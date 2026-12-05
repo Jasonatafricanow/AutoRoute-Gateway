@@ -59,24 +59,18 @@ peer looks like loopback: configure a token in that case.
 
 ## Request flow
 
-```text
-OpenAI-compatible request
-        |
-        v
-Virtual Model Resolver
-        |
-        v
-Capability Gate
-        |
-        v
-Candidate Builder / Scorer
-        |
-        v
-Executor + Fallback Engine
-        |
-        +-- failure before response commit --> next legal candidate
-        |
-        +-- failure after response commit ---> PARTIAL_STREAM_FAILURE
+```mermaid
+flowchart TB
+  R["OpenAI-compatible request"] --> V["Virtual Model Resolver"]
+  V --> CG["Capability Gate<br/>drop candidates that lack<br/>vision / tools / context"]
+  CG --> S["Candidate Builder / Scorer<br/>provider × credential × model"]
+  S --> E["Executor + Fallback Engine"]
+  E -->|"failure before response commit"| N["next legal candidate"]
+  N --> E
+  E -->|"failure after response commit"| P["PARTIAL_STREAM_FAILURE"]:::bad
+  E -->|"success"| OK["response"]:::good
+  classDef bad fill:#fde2e1,stroke:#c0392b,color:#7b241c
+  classDef good fill:#e3f4e8,stroke:#2e7d4f,color:#1b4d31
 ```
 
 ## Bounded completeness
