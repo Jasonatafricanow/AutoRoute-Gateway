@@ -1,4 +1,22 @@
-# AutoRoute-Gateway (v0.3.1)
+# AutoRoute-Gateway
+
+[![CI](https://github.com/Jasonatafricanow/AutoRoute-Gateway/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/Jasonatafricanow/AutoRoute-Gateway/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+![Python](https://img.shields.io/badge/python-%E2%89%A53.11-3776AB?logo=python&logoColor=white)
+![Version](https://img.shields.io/badge/version-0.3.1-555)
+
+**An OpenAI-compatible LLM gateway that stays correct when providers fail halfway.**
+
+- **Capability before scoring.** Candidates that lack streaming, tools, vision or enough context are dropped before any preference logic runs.
+- **Credential, not provider, is the unit of health.** One exhausted or invalid key does not take down every key for that provider.
+- **A hard response-commit point.** Fallback is legal only before output reaches the client; after that the gateway reports `PARTIAL_STREAM_FAILURE` instead of stitching two models' answers together.
+
+```bash
+python -m pip install -e ".[dev]"
+python -m tools.run_gateway --config gateway.yaml --env .env
+```
+
+---
 
 AutoRoute-Gateway is a capability-aware LLM gateway for routing requests across multiple
 providers and credentials while preserving explicit failure and response-commit semantics.
@@ -32,6 +50,22 @@ Three distinctions drive the design:
    response content is committed, silently switching providers risks constructing a mixed
    response that no upstream produced, so the gateway surfaces a partial-stream failure.
 
+## Request flow
+
+```mermaid
+flowchart TB
+  R["OpenAI-compatible request"] --> V["Virtual Model Resolver"]
+  V --> CG["Capability Gate<br/>drop candidates that lack<br/>vision / tools / context"]
+  CG --> S["Candidate Builder / Scorer<br/>provider × credential × model"]
+  S --> E["Executor + Fallback Engine"]
+  E -->|"failure before response commit"| N["next legal candidate"]
+  N --> E
+  E -->|"failure after response commit"| P["PARTIAL_STREAM_FAILURE"]:::bad
+  E -->|"success"| OK["response"]:::good
+  classDef bad fill:#fde2e1,stroke:#c0392b,color:#7b241c
+  classDef good fill:#e3f4e8,stroke:#2e7d4f,color:#1b4d31
+```
+
 ## Audit corrections
 
 A later review found several correctness problems in the first public release. The repair
@@ -56,22 +90,6 @@ Without `server.auth.token`, the gateway serves loopback peers only and addition
 requests carrying `Origin` or a non-loopback `Host`, so a web page in a local browser cannot
 reach it via cross-origin requests or DNS rebinding. Behind a same-host reverse proxy every
 peer looks like loopback: configure a token in that case.
-
-## Request flow
-
-```mermaid
-flowchart TB
-  R["OpenAI-compatible request"] --> V["Virtual Model Resolver"]
-  V --> CG["Capability Gate<br/>drop candidates that lack<br/>vision / tools / context"]
-  CG --> S["Candidate Builder / Scorer<br/>provider × credential × model"]
-  S --> E["Executor + Fallback Engine"]
-  E -->|"failure before response commit"| N["next legal candidate"]
-  N --> E
-  E -->|"failure after response commit"| P["PARTIAL_STREAM_FAILURE"]:::bad
-  E -->|"success"| OK["response"]:::good
-  classDef bad fill:#fde2e1,stroke:#c0392b,color:#7b241c
-  classDef good fill:#e3f4e8,stroke:#2e7d4f,color:#1b4d31
-```
 
 ## Bounded completeness
 
