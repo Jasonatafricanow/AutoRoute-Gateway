@@ -24,6 +24,8 @@ providers and credentials while preserving explicit failure and response-commit 
 The project is primarily about **routing correctness under partial failure**, not about
 claiming that one scoring formula can always choose the objectively best model.
 
+One-page architecture map (module dependencies, interface contracts, pitfalls already hit): [ARCHITECTURE.md](ARCHITECTURE.md).
+
 ## Core boundaries
 
 ```text
