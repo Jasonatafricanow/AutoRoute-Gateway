@@ -15,15 +15,17 @@ sees EOF immediately and returns without hanging.
 """
 from __future__ import annotations
 
+from pathlib import Path
 import subprocess
 import sys
 import os
 
-GATEWAY_ROOT = r"C:\workspace\model-gateway"
-GATEWAY_PYTHON = os.path.join(GATEWAY_ROOT, r".venv\Scripts\python.exe")
+_SCRIPT_DIR = Path(__file__).resolve().parent
+GATEWAY_ROOT = os.environ.get("GATEWAY_ROOT") or str(_SCRIPT_DIR)
+GATEWAY_PYTHON = os.environ.get("GATEWAY_PYTHON") or os.path.join(GATEWAY_ROOT, ".venv", "Scripts", "python.exe")
 GATEWAY_SCRIPT = os.path.join(GATEWAY_ROOT, "tools", "run_gateway.py")
-GATEWAY_CONFIG = os.path.join(GATEWAY_ROOT, "gateway.yaml")
-GATEWAY_LOG = os.path.join(GATEWAY_ROOT, "gateway.log")
+GATEWAY_CONFIG = os.environ.get("GATEWAY_CONFIG") or os.path.join(GATEWAY_ROOT, "gateway.yaml")
+GATEWAY_LOG = os.environ.get("GATEWAY_LOG") or os.path.join(GATEWAY_ROOT, "gateway.log")
 
 # Windows process creation flags:
 #   CREATE_NEW_PROCESS_GROUP  – prevents Ctrl+C broadcast to the child
@@ -31,7 +33,10 @@ GATEWAY_LOG = os.path.join(GATEWAY_ROOT, "gateway.log")
 #                               no inherited console handles
 # Combining them gives us a clean slate: the gateway Python process starts
 # with no stdio, stdout or stderr handles borrowed from the recovery cmd.exe.
-DETACHED = subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.DETACHED_PROCESS
+DETACHED = (
+    getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+    | getattr(subprocess, "DETACHED_PROCESS", 0)
+)
 
 def main() -> None:
     argv = [

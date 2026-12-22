@@ -80,10 +80,14 @@ class OpenAiCompatibleAdapter(ProviderAdapter):
         return model.capabilities
 
     def _classify_http_error(self, exc: httpx.HTTPStatusError) -> UpstreamHttpError:
-        body = exc.response.text
+        status = exc.response.status_code
         headers = {k.lower(): v for k, v in exc.response.headers.items()}
-        # never let the body of an auth failure leak a key back to logs
-        return UpstreamHttpError(exc.response.status_code, body, headers)
+        # Drop raw response bodies on auth failures so echoed credentials never leak to logs or state.
+        if status in (401, 403):
+            body = f"upstream auth error (HTTP {status})"
+        else:
+            body = exc.response.text
+        return UpstreamHttpError(status, body, headers)
 
     async def _request_json(self, method: str, url: str, credential_secret: str, *, json_body: dict | None = None) -> httpx.Response:
         try:
@@ -107,7 +111,8 @@ class OpenAiCompatibleAdapter(ProviderAdapter):
         try:
             async with self._http().stream("POST", self.chat_url, headers=self._headers(credential_secret), json=body) as resp:
                 if resp.status_code >= 400:
-                    text = (await resp.aread()).decode("utf-8", "replace")
+                    if resp.status_code not in (401, 403):
+                        await resp.aread()
                     raise self._classify_http_error(httpx.HTTPStatusError(f"{resp.status_code}", request=resp.request, response=resp))
                 async for event in _iter_sse_events(resp):
                     yield event

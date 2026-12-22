@@ -9,7 +9,7 @@ server:
   port: 8700
   database_path: gateway.db
   # auth:                      # REQUIRED for non-loopback deployment (§24.22)
-  #   token: ${GATEWAY_AUTH_TOKEN}
+  #   token_env: GATEWAY_AUTH_TOKEN  # resolved from .env / environment (never hardcode secrets in YAML)
   # allow_ips: []              # network ACL (loopback-only when empty)
 
 # Gate B2 output — authoritative capability declarations (§24.21)

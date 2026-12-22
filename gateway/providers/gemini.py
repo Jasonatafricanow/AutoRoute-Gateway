@@ -107,7 +107,8 @@ class GeminiAdapter(ProviderAdapter):
         except httpx.HTTPError as exc:
             raise AdapterError(f"{self.provider_id} transport failure: {exc}") from exc
         if resp.status_code >= 400:
-            raise UpstreamHttpError(resp.status_code, resp.text, dict(resp.headers))
+            body = f"upstream auth error (HTTP {resp.status_code})" if resp.status_code in (401, 403) else resp.text
+            raise UpstreamHttpError(resp.status_code, body, dict(resp.headers))
         return self._to_openai(resp.json(), model_id)
 
     async def chat_completions_stream(self, payload: ChatPayload, credential_secret: str, model_id: str) -> AsyncIterator[dict]:
@@ -116,7 +117,10 @@ class GeminiAdapter(ProviderAdapter):
         try:
             async with self._http().stream("POST", url, headers=self._headers(credential_secret), json=body) as resp:
                 if resp.status_code >= 400:
-                    text = (await resp.aread()).decode("utf-8", "replace")
+                    if resp.status_code in (401, 403):
+                        text = f"upstream auth error (HTTP {resp.status_code})"
+                    else:
+                        text = (await resp.aread()).decode("utf-8", "replace")
                     raise UpstreamHttpError(resp.status_code, text, dict(resp.headers))
                 async for line in resp.aiter_lines():
                     line = line.strip()

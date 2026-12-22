@@ -6,6 +6,7 @@ or credential values.
 
 from __future__ import annotations
 
+import hmac
 import json
 from datetime import datetime, timezone
 from pathlib import Path
@@ -16,7 +17,22 @@ import httpx
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 
+from ..app import _allowed, _browser_forged
+from ..config.schema import ServerConfig, validate_server_security
 from .schema_extract import header_schema, request_schema, response_schema, schema_of
+
+_HOP_BY_HOP_HEADERS = frozenset({
+    "connection",
+    "keep-alive",
+    "proxy-authenticate",
+    "proxy-authorization",
+    "proxy-connection",
+    "te",
+    "trailer",
+    "trailers",
+    "transfer-encoding",
+    "upgrade",
+})
 
 
 class CaptureRecorder:
@@ -61,7 +77,12 @@ def _synthetic_response(model: str) -> dict[str, Any]:
 
 
 def _forward_headers(request: Request) -> dict[str, str]:
-    blocked = {"host", "content-length", "connection"}
+    blocked = set(_HOP_BY_HOP_HEADERS) | {"host", "content-length"}
+    for conn_value in request.headers.getlist("connection"):
+        for token in conn_value.split(","):
+            name = token.strip().lower()
+            if name:
+                blocked.add(name)
     return {
         key: value
         for key, value in request.headers.items()
@@ -72,8 +93,43 @@ def _forward_headers(request: Request) -> dict[str, str]:
 def create_capture_app(
     recorder: CaptureRecorder,
     upstream: str | None = None,
+    *,
+    auth_token: str | None = None,
+    allow_ips: list[str] | None = None,
+    bind: str = "127.0.0.1",
 ) -> FastAPI:
+    acl = list(allow_ips or [])
+    validate_server_security(
+        ServerConfig(bind=bind, auth_token=auth_token, allow_ips=acl)
+    )
     app = FastAPI(title="AutoRoute Capture Gateway")
+
+    @app.middleware("http")
+    async def security_middleware(request: Request, call_next):
+        client_ip = request.client.host if request.client else ""
+        if auth_token:
+            auth = request.headers.get("authorization", "")
+            expected = f"Bearer {auth_token}"
+            if not hmac.compare_digest(auth.encode("utf-8"), expected.encode("utf-8")):
+                return JSONResponse(
+                    status_code=401,
+                    content={"error": {"message": "capture proxy auth required"}},
+                )
+        elif _browser_forged(request):
+            return JSONResponse(
+                status_code=403,
+                content={
+                    "error": {
+                        "message": "cross-origin or non-loopback Host refused; configure a capture auth token"
+                    }
+                },
+            )
+        if not _allowed(client_ip, acl):
+            return JSONResponse(
+                status_code=403,
+                content={"error": {"message": "network ACL denied"}},
+            )
+        return await call_next(request)
 
     @app.post("/v1/chat/completions")
     async def chat_completions(request: Request) -> Response:

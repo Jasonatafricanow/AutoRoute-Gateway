@@ -14,7 +14,7 @@ from fastapi.responses import JSONResponse
 
 from .api import openai as openai_api
 from .api import status as status_api
-from .config.schema import GatewayConfig, SecretResolver
+from .config.schema import GatewayConfig, SecretResolver, validate_server_security
 from .service import GatewayService
 from .state.store import StateStore
 
@@ -62,6 +62,7 @@ def _browser_forged(request: Request) -> bool:
 
 
 def create_app(config: GatewayConfig, resolver: SecretResolver, store: StateStore, service: GatewayService | None = None) -> FastAPI:
+    validate_server_security(config.server)
     app = FastAPI(title="model-gateway", version="0.3.1")
     app.state.service = service or GatewayService(config, resolver, store)
     app.state.store = store
