@@ -9,12 +9,109 @@ gateway.db   = runtime state (SQLite), never configuration.
 
 from __future__ import annotations
 
+import ipaddress
 import os
+import re
 from dataclasses import dataclass, field
 from pathlib import Path
 
 from ..domain.capability import Capability, CapabilitySet
 from ..domain.state import ResetPolicy, ResetPolicyType
+
+
+class ConfigError(RuntimeError):
+    pass
+
+
+_UNEXPANDED_PLACEHOLDER_RE = re.compile(r"\$\{[^}]*\}")
+_EXACT_ENV_REF_RE = re.compile(r"^\$\{([A-Za-z_][A-Za-z0-9_]*)\}$")
+_MIN_NON_LOOPBACK_TOKEN_LEN = 16
+_WEAK_AUTH_TOKENS = frozenset({
+    "changeme",
+    "change-me",
+    "change_me",
+    "replace-me",
+    "replace_me",
+    "secret",
+    "password",
+    "token",
+    "default",
+    "admin",
+    "test",
+    "example",
+    "placeholder",
+    "your-token",
+    "your-token-here",
+    "your_token_here",
+    "gateway-token",
+})
+
+
+def is_loopback_bind(bind: str) -> bool:
+    """Return True only when bind resolves to a loopback interface."""
+    host = (bind or "").strip().lower()
+    if not host:
+        return False
+    if host.startswith("[") and host.endswith("]"):
+        host = host[1:-1]
+    if host == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
+def has_non_loopback_allow_ips(allow_ips: list[str]) -> bool:
+    """Return True if allow_ips includes any non-loopback IP or subnet.
+
+    Raises ConfigError for malformed IP/CIDR entries rather than failing open.
+    """
+    for raw_entry in allow_ips:
+        entry = (raw_entry or "").strip()
+        if not entry:
+            raise ConfigError("empty entry in server.allow_ips")
+        try:
+            net = ipaddress.ip_network(entry, strict=False)
+        except ValueError as exc:
+            raise ConfigError(f"invalid server.allow_ips entry: {raw_entry!r}") from exc
+        if not net.is_loopback:
+            return True
+    return False
+
+
+def is_weak_auth_token(token: str | None) -> bool:
+    """Check whether token is empty or too weak for non-loopback deployment."""
+    t = (token or "").strip()
+    if len(t) < _MIN_NON_LOOPBACK_TOKEN_LEN:
+        return True
+    if t.lower() in _WEAK_AUTH_TOKENS:
+        return True
+    if len(set(t)) < 4:
+        return True
+    return False
+
+
+def validate_server_security(server: "ServerConfig") -> None:
+    """Enforce auth_token hygiene and non-loopback deployment protection (§24.22)."""
+    if server.auth_token is not None and _UNEXPANDED_PLACEHOLDER_RE.search(server.auth_token):
+        raise ConfigError(
+            "server.auth_token contains an unexpanded ${...} placeholder; "
+            "set GATEWAY_AUTH_TOKEN in .env or environment"
+        )
+    non_loopback_bind = not is_loopback_bind(server.bind)
+    non_loopback_acl = has_non_loopback_allow_ips(server.allow_ips)
+    if non_loopback_bind or non_loopback_acl:
+        if not (server.auth_token or "").strip():
+            raise ConfigError(
+                "non-loopback server.bind or server.allow_ips requires server.auth_token "
+                "(set GATEWAY_AUTH_TOKEN in .env or environment)"
+            )
+        if is_weak_auth_token(server.auth_token):
+            raise ConfigError(
+                f"server.auth_token is too weak for non-loopback deployment "
+                f"(require at least {_MIN_NON_LOOPBACK_TOKEN_LEN} characters and >=4 distinct characters)"
+            )
 
 
 @dataclass(frozen=True)
@@ -179,14 +276,47 @@ def _route(raw_name: str, raw: dict) -> RouteConfig:
     return RouteConfig(name=raw_name, description=raw.get("description", ""), steps=steps)
 
 
-def gateway_config_from_dict(raw: dict) -> GatewayConfig:
+def _lookup_env(var_name: str, env: dict[str, str] | None) -> str | None:
+    if env is not None:
+        val = env.get(var_name)
+        if val is not None and val.strip():
+            return val.strip()
+    val = os.environ.get(var_name)
+    if val is not None and val.strip():
+        return val.strip()
+    return None
+
+
+def _resolve_auth_token(auth: dict, env: dict[str, str] | None) -> str | None:
+    raw_token = auth.get("token")
+    if raw_token is not None and str(raw_token).strip():
+        token_str = str(raw_token).strip()
+        match = _EXACT_ENV_REF_RE.match(token_str)
+        if match:
+            expanded = _lookup_env(match.group(1), env)
+            # Leave unexpanded literal intact if unset so _validate raises ConfigError
+            return expanded if expanded is not None else token_str
+        return token_str
+
+    token_env = auth.get("token_env")
+    if token_env is not None and str(token_env).strip():
+        var_name = str(token_env).strip()
+        resolved = _lookup_env(var_name, env)
+        if resolved is None:
+            return f"${{{var_name}}}"
+        return resolved
+
+    return _lookup_env("GATEWAY_AUTH_TOKEN", env)
+
+
+def gateway_config_from_dict(raw: dict, env: dict[str, str] | None = None) -> GatewayConfig:
     server_raw = raw.get("server") or {}
     auth = server_raw.get("auth") or {}
     server = ServerConfig(
         bind=server_raw.get("bind", "127.0.0.1"),
         port=int(server_raw.get("port", 8700)),
         database_path=server_raw.get("database_path", "gateway.db"),
-        auth_token=auth.get("token") or os.environ.get("GATEWAY_AUTH_TOKEN"),
+        auth_token=_resolve_auth_token(auth, env),
         allow_ips=list(server_raw.get("allow_ips") or []),
     )
     return GatewayConfig(

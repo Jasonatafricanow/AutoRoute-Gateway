@@ -14,6 +14,7 @@ import uvicorn
 
 from gateway.app import create_app
 from gateway.config import apply_capability_matrix, load_capability_matrix, load_gateway_config
+from gateway.config.schema import ServerConfig, validate_server_security
 from gateway.state.sqlite import SqliteStateStore
 
 
@@ -34,10 +35,28 @@ def main() -> int:
         matrix = load_capability_matrix(config.capability_matrix_path)
         config = apply_capability_matrix(config, matrix)
 
-    store = SqliteStateStore(config.server.database_path)
-    app = create_app(config, resolver, store)
     host = args.host or config.server.bind
     port = args.port or config.server.port
+    if host != config.server.bind or port != config.server.port:
+        effective_server = ServerConfig(
+            bind=host,
+            port=port,
+            database_path=config.server.database_path,
+            auth_token=config.server.auth_token,
+            allow_ips=list(config.server.allow_ips),
+        )
+        validate_server_security(effective_server)
+        config = type(config)(
+            routes=config.routes,
+            providers=config.providers,
+            server=effective_server,
+            capability_matrix_path=config.capability_matrix_path,
+            codex_enabled=config.codex_enabled,
+            log_dir=config.log_dir,
+        )
+
+    store = SqliteStateStore(config.server.database_path)
+    app = create_app(config, resolver, store)
     print(f"[model-gateway] listening on http://{host}:{port} (db={config.server.database_path})")
     uvicorn.run(app, host=host, port=port, log_level="info")
     return 0

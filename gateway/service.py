@@ -15,8 +15,9 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import re
 import uuid
-from typing import Any, AsyncIterator
+from typing import Any, AsyncIterator, Iterable
 
 from .config.schema import GatewayConfig, SecretResolver
 from .domain.capability import CapabilitySet, required_capabilities_from_request
@@ -97,9 +98,26 @@ def _is_valid_chunk(event: dict) -> bool:
     return False
 
 
-def _sanitize(text: str, limit: int = 300) -> str:
-    text = (text or "").replace("Bearer ", "").replace("bearer ", "")
-    return text[:limit]
+_BEARER_TOKEN_RE = re.compile(r"(?i)\bBearer\s+\S+")
+_SK_SECRET_RE = re.compile(r"(?<![A-Za-z0-9_-])sk-[A-Za-z0-9._-]{4,}")
+_AIZA_SECRET_RE = re.compile(r"(?<![A-Za-z0-9_-])AIza[0-9A-Za-z_-]{10,}")
+_AUTH_KV_RE = re.compile(r"(?i)\b(x-api-key|x-goog-api-key|api[_-]?key)\s*[:=]\s*\S+")
+
+#: Bounds for pre-commit SSE buffering before the first substantive chunk or [DONE].
+MAX_PRECOMMIT_SSE_EVENTS = 64
+MAX_PRECOMMIT_SSE_BYTES = 256 * 1024
+
+
+def _sanitize(text: str, limit: int = 300, *, secrets: Iterable[str] | None = None) -> str:
+    cleaned = text or ""
+    if secrets:
+        for secret in sorted({s for s in secrets if s and len(s) >= 4}, key=len, reverse=True):
+            cleaned = cleaned.replace(secret, "[REDACTED]")
+    cleaned = _BEARER_TOKEN_RE.sub("Bearer [REDACTED]", cleaned)
+    cleaned = _SK_SECRET_RE.sub("[REDACTED]", cleaned)
+    cleaned = _AIZA_SECRET_RE.sub("[REDACTED]", cleaned)
+    cleaned = _AUTH_KV_RE.sub(r"\1: [REDACTED]", cleaned)
+    return cleaned[:limit]
 
 
 class StreamHandle:
@@ -180,14 +198,32 @@ class GatewayService:
         key = next(k for k in key_cfg.keys if k.id == candidate.credential_id)
         return self.resolver.require(key.env)
 
-    def _candidate_failure(self, exc: Exception) -> CandidateFailure:
+    def _active_secrets(self) -> list[str]:
+        secrets: list[str] = []
+        if self.config.server.auth_token:
+            secrets.append(self.config.server.auth_token)
+        for pc in self.config.providers.values():
+            for key in pc.keys:
+                val = self.resolver.resolve(key.env)
+                if val:
+                    secrets.append(val)
+        return secrets
+
+    def _candidate_failure(self, exc: Exception, active_secrets: Iterable[str] | None = None) -> CandidateFailure:
+        secrets = self._active_secrets()
+        if active_secrets:
+            secrets.extend(active_secrets)
         if isinstance(exc, UpstreamHttpError):
             error_class = classify_error(exc.status, exc.body_text, exc.headers)
-            return CandidateFailure(error_class, status=exc.status, message=_sanitize(exc.body_text))
+            if exc.status in (401, 403):
+                message = f"upstream auth error (HTTP {exc.status})"
+            else:
+                message = _sanitize(exc.body_text, secrets=secrets)
+            return CandidateFailure(error_class, status=exc.status, message=message)
         if isinstance(exc, AdapterError):
             error_class = classify_error(None, str(exc))
-            return CandidateFailure(error_class, message=_sanitize(str(exc)))
-        return CandidateFailure(ErrorClass.SERVER, message=_sanitize(str(exc)))
+            return CandidateFailure(error_class, message=_sanitize(str(exc), secrets=secrets))
+        return CandidateFailure(ErrorClass.SERVER, message=_sanitize(str(exc), secrets=secrets))
 
     # --- main entry: non-stream ---
     async def chat(self, virtual_model: str, payload: dict) -> dict:
@@ -219,7 +255,7 @@ class GatewayService:
             try:
                 body = await adapter.chat_completions(payload, secret, candidate.concrete_model.model_id)
             except Exception as exc:  # noqa: BLE001
-                raise self._candidate_failure(exc) from exc
+                raise self._candidate_failure(exc, active_secrets=[secret]) from exc
             body = dict(body)
             body["model"] = virtual_model
             holder["body"] = body
@@ -261,6 +297,8 @@ class GatewayService:
             adapter = self.adapter_for(candidate)
             secret = self._secret(candidate)
             buffered: list[dict] = []
+            buffered_bytes = 0
+            events: AsyncIterator[dict] | None = None
 
             try:
                 events = adapter.chat_completions_stream(
@@ -272,6 +310,7 @@ class GatewayService:
                 while True:
                     event = await events.__anext__()
                     buffered.append(event)
+                    buffered_bytes += len(json.dumps(event, ensure_ascii=False).encode("utf-8"))
 
                     # A clean terminal event is a successful (possibly empty)
                     # stream. Otherwise wait for substantive output before
@@ -280,7 +319,13 @@ class GatewayService:
                         selected = StreamHandle(candidate, events, buffered)
                         break
 
+                    if len(buffered) >= MAX_PRECOMMIT_SSE_EVENTS or buffered_bytes > MAX_PRECOMMIT_SSE_BYTES:
+                        raise AdapterError("pre-commit SSE buffer limit exceeded")
+
             except StopAsyncIteration:
+                aclose = getattr(events, "aclose", None)
+                if aclose is not None:
+                    await aclose()
                 self.store.record_route_event(
                     {
                         "request_id": request_id,
@@ -296,9 +341,12 @@ class GatewayService:
                 selected = None
                 continue
             except Exception as exc:  # noqa: BLE001
+                aclose = getattr(events, "aclose", None)
+                if aclose is not None:
+                    await aclose()
                 # Buffered metadata has not reached the caller. This remains a
                 # pre-commit failure and may fall through to another provider.
-                failure = self._candidate_failure(exc)
+                failure = self._candidate_failure(exc, active_secrets=[secret])
                 self.fallback._apply_failure(candidate, failure)  # noqa: SLF001
                 self.store.record_route_event(
                     {

@@ -1,39 +1,47 @@
 @echo off
-REM InfraDeck-managed restart for model-gateway (deployment_id: gateway-node)
-REM
-REM Canonical path: InfraDeck resolves deployment_id=gateway-node -> recovery_action_id ->
-REM ra-gateway-node -> target=this file. No caller-supplied arguments are used.
-REM This script is read-only from InfraDeck's perspective; InfraDeck only runs it, never reads it.
+REM Managed restart helper for model-gateway.
+REM Override defaults via GATEWAY_ROOT, GATEWAY_PYTHON, GATEWAY_PORT, or GATEWAY_HEALTH_URL.
 
 setlocal EnableExtensions EnableDelayedExpansion
-set "ROOT=C:\workspace\model-gateway"
-set "PYTHON=C:\workspace\model-gateway\.venv\Scripts\python.exe"
-set "HEALTH_URL=http://127.0.0.1:8700/health"
+if not defined GATEWAY_ROOT set "GATEWAY_ROOT=%~dp0"
+if "%GATEWAY_ROOT:~-1%"=="\" set "GATEWAY_ROOT=%GATEWAY_ROOT:~0,-1%"
+set "ROOT=%GATEWAY_ROOT%"
+if defined GATEWAY_PYTHON (
+    set "PYTHON=%GATEWAY_PYTHON%"
+) else (
+    set "PYTHON=%ROOT%\.venv\Scripts\python.exe"
+)
+if not defined GATEWAY_PORT set "GATEWAY_PORT=8700"
+if defined GATEWAY_HEALTH_URL (
+    set "HEALTH_URL=%GATEWAY_HEALTH_URL%"
+) else (
+    set "HEALTH_URL=http://127.0.0.1:%GATEWAY_PORT%/health"
+)
 
-REM === Step 1: Find and kill the process holding port 8700 ===
+REM === Step 1: Find and kill the process holding the gateway port ===
 REM netstat output may contain multiple lines per port (LISTENING + TIME_WAIT).
 REM Use /C:"LISTENING" to match only the LISTENING state line.
 REM Line format: TCP  127.0.0.1:8700  0.0.0.0:0  LISTENING  <PID>
 REM tokens: [0]=TCP [1]=local [2]=remote [3]=LISTENING [4]=PID
-for /f "tokens=5" %%P in ('netstat -ano ^| findstr /C:":8700" ^| findstr /C:"LISTENING"') do (
-    echo [restart-model-gateway] killing PID %%P on port 8700
+for /f "tokens=5" %%P in ('netstat -ano ^| findstr /C:":%GATEWAY_PORT%" ^| findstr /C:"LISTENING"') do (
+    echo [restart-model-gateway] killing PID %%P on port %GATEWAY_PORT%
     taskkill /F /PID %%P >nul 2>&1
 )
 
-REM === Step 2: Wait up to 10s for port 8700 to be released ===
+REM === Step 2: Wait up to 10s for the gateway port to be released ===
 set "WAIT=0"
 :wait_port
-netstat -ano | findstr /C:":8700" | findstr /C:"LISTENING" >nul 2>&1
+netstat -ano | findstr /C:":%GATEWAY_PORT%" | findstr /C:"LISTENING" >nul 2>&1
 if not errorlevel 1 (
     if !WAIT! LSS 10 (
         set /a WAIT+=1
         ping -n 2 127.0.0.1 >nul
         goto :wait_port
     )
-    echo [restart-model-gateway] FAIL: port 8700 still LISTENING after 10s
+    echo [restart-model-gateway] FAIL: port %GATEWAY_PORT% still LISTENING after 10s
     exit /b 2
 )
-echo [restart-model-gateway] port 8700 released
+echo [restart-model-gateway] port %GATEWAY_PORT% released
 
 REM === Step 3: Relaunch the gateway via a detached Python launcher ===
 REM CRITICAL: the long-lived gateway MUST NOT inherit the parent cmd.exe's

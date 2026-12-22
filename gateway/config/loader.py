@@ -8,17 +8,15 @@ import yaml
 
 from ..domain.capability import Capability, CapabilitySet
 from .schema import (
+    ConfigError,
     GatewayConfig,
     ProviderConfig,
     RouteConfig,
     SecretResolver,
     gateway_config_from_dict,
     load_dotenv,
+    validate_server_security,
 )
-
-
-class ConfigError(RuntimeError):
-    pass
 
 
 def load_gateway_config(yaml_path: str | Path, env_path: str | Path | None = None, env: dict[str, str] | None = None) -> tuple[GatewayConfig, SecretResolver]:
@@ -30,13 +28,14 @@ def load_gateway_config(yaml_path: str | Path, env_path: str | Path | None = Non
     if not yp.exists():
         raise ConfigError(f"gateway.yaml not found: {yp}")
     raw = yaml.safe_load(yp.read_text(encoding="utf-8")) or {}
-    config = gateway_config_from_dict(raw)
 
     merged_env: dict[str, str] = {}
     if env_path:
         load_dotenv(env_path, merged_env)
     if env:
         merged_env.update(env)
+
+    config = gateway_config_from_dict(raw, env=merged_env)
     resolver = SecretResolver(merged_env)
 
     _validate(config)
@@ -83,6 +82,7 @@ def apply_capability_matrix(config: GatewayConfig, matrix: dict[str, CapabilityS
 
 
 def _validate(config: GatewayConfig) -> None:
+    validate_server_security(config.server)
     for name, route in config.routes.items():
         if not route.steps:
             raise ConfigError(f"route {name!r} has no provider steps")

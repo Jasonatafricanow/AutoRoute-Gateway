@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 
 from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse, StreamingResponse
@@ -18,19 +19,52 @@ from ..service import GatewayService, PartialStreamFailure, RequestValidationErr
 log = logging.getLogger("gateway")
 router = APIRouter()
 
+#: Maximum accepted JSON request body size for /v1/chat/completions (default 10 MiB).
+MAX_REQUEST_BODY_BYTES = int(os.environ.get("GATEWAY_MAX_REQUEST_BODY_BYTES", str(10 * 1024 * 1024)))
+
 
 def _error_json(status: int, message: str, error_class: str | None = None) -> JSONResponse:
     body = {"error": {"message": message, "type": "gateway_error", "code": error_class or "gateway_error"}}
     return JSONResponse(status_code=status, content=body)
 
 
+async def _read_bounded_json(request: Request) -> tuple[object | None, JSONResponse | None]:
+    max_bytes = MAX_REQUEST_BODY_BYTES
+    content_length = request.headers.get("content-length")
+    if content_length is not None:
+        try:
+            declared = int(content_length)
+        except ValueError:
+            return None, _error_json(400, "invalid Content-Length header")
+        if declared > max_bytes:
+            return None, _error_json(
+                413,
+                f"request body exceeds maximum size of {max_bytes} bytes",
+                "payload_too_large",
+            )
+
+    buf = bytearray()
+    async for chunk in request.stream():
+        buf.extend(chunk)
+        if len(buf) > max_bytes:
+            return None, _error_json(
+                413,
+                f"request body exceeds maximum size of {max_bytes} bytes",
+                "payload_too_large",
+            )
+
+    try:
+        return json.loads(buf.decode("utf-8")), None
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        return None, _error_json(400, "invalid JSON body")
+
+
 @router.post("/chat/completions")
 async def chat_completions(request: Request):
     service: GatewayService = request.app.state.service
-    try:
-        payload = await request.json()
-    except json.JSONDecodeError:
-        return _error_json(400, "invalid JSON body")
+    payload, err = await _read_bounded_json(request)
+    if err is not None:
+        return err
 
     if not isinstance(payload, dict):
         return _error_json(400, "body must be a JSON object")

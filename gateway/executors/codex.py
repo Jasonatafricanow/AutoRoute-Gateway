@@ -175,17 +175,23 @@ class CodexExecutor(ExecutorAdapter):
                     cwd=workspace,
                     env=_isolated_executor_env(workspace),
                 )
-                stdout, stderr = await asyncio.wait_for(
-                    proc.communicate(prompt.encode("utf-8")),
-                    timeout=EXEC_TIMEOUT_SECONDS,
-                )
-        except asyncio.TimeoutError:
-            return {
-                "ok": False,
-                "error_class": "timeout",
-                "message": f"codex exec timed out after {EXEC_TIMEOUT_SECONDS}s",
-                "latency_ms": int((time.perf_counter() - started) * 1000),
-            }
+                try:
+                    stdout, stderr = await asyncio.wait_for(
+                        proc.communicate(prompt.encode("utf-8")),
+                        timeout=EXEC_TIMEOUT_SECONDS,
+                    )
+                except asyncio.TimeoutError:
+                    try:
+                        proc.kill()
+                    except ProcessLookupError:
+                        pass
+                    await proc.wait()
+                    return {
+                        "ok": False,
+                        "error_class": "timeout",
+                        "message": f"codex exec timed out after {EXEC_TIMEOUT_SECONDS}s",
+                        "latency_ms": int((time.perf_counter() - started) * 1000),
+                    }
         except FileNotFoundError:
             return {"ok": False, "error_class": "server", "message": "codex CLI not installed"}
         latency_ms = int((time.perf_counter() - started) * 1000)
