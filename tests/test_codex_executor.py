@@ -11,6 +11,8 @@ import asyncio
 import json
 from unittest.mock import AsyncMock, patch
 
+import pytest
+
 from gateway.domain.capability import Capability
 from gateway.executors import CodexExecutor, chat_response_from_executor, parse_jsonl, prompt_from_task
 from gateway.providers.base import AdapterError
@@ -97,25 +99,10 @@ def test_capability_manifest_enabled():
 
 def test_execute_disabled_raises():
     async def run():
-        with pytest_raises(AdapterError):
+        with pytest.raises(AdapterError):
             await CodexExecutor(enabled=False).execute({})
 
     asyncio.run(run())
-
-
-def pytest_raises(exc):
-    return _Raises(exc)
-
-
-class _Raises:
-    def __init__(self, exc):
-        self.exc = exc
-
-    def __enter__(self):
-        return self
-
-    def __exit__(self, exc_type, exc, tb):
-        return exc_type is not None and issubclass(exc_type, self.exc)
 
 
 def test_execute_success():
