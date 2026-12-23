@@ -98,11 +98,15 @@ def main() -> int:
         from gateway.config.loader import load_gateway_config
         from gateway.routing.candidate_builder import build_candidates
         from gateway.routing.scorer import score_candidates
-        from gateway.state.store import InMemoryStateStore
+        from gateway.state.sqlite import SqliteStateStore
 
         cfg, _ = load_gateway_config("gateway.yaml")
         cands = build_candidates("gateway-fast", cfg)
-        scored = score_candidates(cands, InMemoryStateStore())
+        store = SqliteStateStore(":memory:")
+        try:
+            scored = score_candidates(cands, store)
+        finally:
+            store.close()
         order = [s.candidate.provider_id for s in scored]
         expected_first = ["amd", "modelscope", "opencode", "deepseek", "codex"]
         ok = order[:5] == expected_first and order[-1] == "opencode"

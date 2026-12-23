@@ -15,7 +15,7 @@ from gateway.routing import (
     build_candidates,
     score_candidates,
 )
-from gateway.state.store import InMemoryStateStore
+from gateway.state.sqlite import SqliteStateStore
 
 from .fakes import completion_body, make_test_config
 
@@ -23,12 +23,12 @@ from .fakes import completion_body, make_test_config
 def _scored(virtual_model="gateway-fast", cfg=None):
     cfg = cfg or make_test_config()
     cands = build_candidates(virtual_model, cfg)
-    return score_candidates(cands, InMemoryStateStore())
+    return score_candidates(cands, SqliteStateStore(":memory:"))
 
 
 @pytest.mark.asyncio
 async def test_success_first_candidate():
-    store = InMemoryStateStore()
+    store = SqliteStateStore(":memory:")
     engine = FallbackEngine(store)
     scored = _scored()
 
@@ -44,7 +44,7 @@ async def test_success_first_candidate():
 @pytest.mark.asyncio
 async def test_amd_down_falls_to_modelscope():
     """Acceptance case 2."""
-    store = InMemoryStateStore()
+    store = SqliteStateStore(":memory:")
     engine = FallbackEngine(store)
     scored = _scored()
     order = iter(["amd", "modelscope"])
@@ -67,7 +67,7 @@ async def test_amd_down_falls_to_modelscope():
 @pytest.mark.asyncio
 async def test_auth_marks_credential_not_provider_and_continues():
     """P0-1: auth = credential AUTH_ERROR → next candidate, NOT global stop."""
-    store = InMemoryStateStore()
+    store = SqliteStateStore(":memory:")
     engine = FallbackEngine(store)
     scored = _scored()
     called = []
@@ -90,7 +90,7 @@ async def test_auth_marks_credential_not_provider_and_continues():
 @pytest.mark.asyncio
 async def test_quota_exhausted_scope_is_credential_only():
     """P0-3: key1 exhausted must not mark key2 or the provider."""
-    store = InMemoryStateStore()
+    store = SqliteStateStore(":memory:")
     engine = FallbackEngine(store)
     scored = _scored()
     path = []
@@ -115,7 +115,7 @@ async def test_quota_exhausted_scope_is_credential_only():
 
 @pytest.mark.asyncio
 async def test_token_limit_retries_same_candidate_then_moves_on():
-    store = InMemoryStateStore()
+    store = SqliteStateStore(":memory:")
     engine = FallbackEngine(store)
     scored = _scored()
     n = {"amd": 0}
@@ -137,7 +137,7 @@ async def test_token_limit_retries_same_candidate_then_moves_on():
 
 @pytest.mark.asyncio
 async def test_stop_when_pool_exhausted():
-    store = InMemoryStateStore()
+    store = SqliteStateStore(":memory:")
     engine = FallbackEngine(store)
     scored = _scored()
 
@@ -155,7 +155,7 @@ async def test_stop_when_pool_exhausted():
 
 @pytest.mark.asyncio
 async def test_committed_stream_failure_stops_immediately():
-    store = InMemoryStateStore()
+    store = SqliteStateStore(":memory:")
     engine = FallbackEngine(store)
     scored = _scored()
     calls = []
@@ -173,7 +173,7 @@ async def test_committed_stream_failure_stops_immediately():
 @pytest.mark.asyncio
 async def test_hard_ceiling_safety_valve():
     """Program-bug protection: unbounded same-candidate retries hit the ceiling."""
-    store = InMemoryStateStore()
+    store = SqliteStateStore(":memory:")
     from gateway.policy.retry_policy import RetryPolicy
 
     # allow effectively unbounded same-candidate retries so the ceiling is what stops us
@@ -189,7 +189,7 @@ async def test_hard_ceiling_safety_valve():
 
 @pytest.mark.asyncio
 async def test_rate_limited_candidate_cooldown_blocks_reuse():
-    store = InMemoryStateStore()
+    store = SqliteStateStore(":memory:")
     engine = FallbackEngine(store)
     scored = _scored()
 

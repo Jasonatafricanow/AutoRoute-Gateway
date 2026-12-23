@@ -7,7 +7,7 @@ import pytest
 from gateway.config.loader import load_gateway_config
 from gateway.config.schema import _route
 from gateway.service import GatewayService
-from gateway.state import InMemoryStateStore
+from gateway.state import SqliteStateStore
 
 
 class FakeAdapter:
@@ -33,7 +33,7 @@ async def test_chat_stream_records_success(monkeypatch):
     cfg.routes["gateway-fast"] = _route(
         "gateway-fast", {"providers": [{"provider": "amd", "model": "DeepSeek-V4-Flash"}]}
     )
-    store = InMemoryStateStore()
+    store = SqliteStateStore(":memory:")
     svc = GatewayService(cfg, resolver, store=store)
     monkeypatch.setattr(svc, "adapter_for", lambda c: FakeAdapter())
     monkeypatch.setattr(svc, "_secret", lambda c: "fake")
@@ -41,8 +41,9 @@ async def test_chat_stream_records_success(monkeypatch):
     events = [e async for e in svc.chat_stream("gateway-fast", {"messages": [{"role": "user", "content": "hi"}]})]
     assert len(events) == 3
 
-    successes = [e for e in store.events if e.get("action") == "success"]
-    assert len(successes) == 1, f"expected one success event, got {store.events}"
+    route_events = store.route_events()
+    successes = [e for e in route_events if e.get("action") == "success"]
+    assert len(successes) == 1, f"expected one success event, got {route_events}"
     assert successes[0]["provider_id"] == "amd"
 
 
@@ -52,7 +53,7 @@ async def test_chat_stream_records_partial_on_mid_stream_error(monkeypatch):
     cfg.routes["gateway-fast"] = _route(
         "gateway-fast", {"providers": [{"provider": "amd", "model": "DeepSeek-V4-Flash"}]}
     )
-    store = InMemoryStateStore()
+    store = SqliteStateStore(":memory:")
     svc = GatewayService(cfg, resolver, store=store)
 
     class BrokenAdapter(FakeAdapter):
@@ -67,7 +68,7 @@ async def test_chat_stream_records_partial_on_mid_stream_error(monkeypatch):
         async for _ in svc.chat_stream("gateway-fast", {"messages": [{"role": "user", "content": "hi"}]}):
             pass
 
-    actions = [e.get("action") for e in store.events]
+    actions = [e.get("action") for e in store.route_events()]
     assert "partial_stream_failure" in actions, actions
 
 @pytest.mark.asyncio
@@ -85,7 +86,7 @@ async def test_role_only_prefix_failure_falls_back_before_commit(monkeypatch):
             ]
         },
     )
-    store = InMemoryStateStore()
+    store = SqliteStateStore(":memory:")
     svc = GatewayService(cfg, resolver, store=store)
 
     class RoleThenFail:
@@ -121,13 +122,14 @@ async def test_role_only_prefix_failure_falls_back_before_commit(monkeypatch):
         {"data": {"choices": [{"delta": {"content": "fallback"}}]}},
         {"data": "[DONE]"},
     ]
+    recorded = store.route_events()
     assert any(
         event.get("provider_id") == "amd"
         and event.get("action") == "next_candidate"
-        for event in store.events
+        for event in recorded
     )
     assert any(
         event.get("provider_id") == "modelscope"
         and event.get("action") == "success"
-        for event in store.events
+        for event in recorded
     )

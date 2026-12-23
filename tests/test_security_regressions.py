@@ -23,7 +23,7 @@ from gateway.policy.error_classifier import ErrorClass
 from gateway.providers.base import UpstreamHttpError
 from gateway.providers.openai_compatible import OpenAiCompatibleAdapter
 from gateway.service import GatewayService, _sanitize
-from gateway.state.store import InMemoryStateStore
+from gateway.state.sqlite import SqliteStateStore
 from tools import capture_proxy
 
 from .fakes import FakeAdapter, FakeStream, chunk, completion_body, make_test_config, make_test_resolver, workdir
@@ -141,7 +141,7 @@ def test_validate_and_create_app_reject_insecure_server_configs(bind, allow_ips,
     with pytest.raises(ConfigError):
         _validate(cfg)
     with pytest.raises(ConfigError):
-        create_app(cfg, make_test_resolver(), InMemoryStateStore())
+        create_app(cfg, make_test_resolver(), SqliteStateStore(":memory:"))
 
 
 def test_validate_allows_non_loopback_with_strong_token():
@@ -289,7 +289,7 @@ def test_sanitize_redacts_bearer_sk_aiza_and_active_secrets():
 def test_service_candidate_failure_drops_401_403_body_and_redacts_other_errors():
     cfg = make_test_config()
     resolver = SecretResolver({"AMD_API_KEY": "my-real-amd-secret-9999"})
-    svc = GatewayService(cfg, resolver, InMemoryStateStore())
+    svc = GatewayService(cfg, resolver, SqliteStateStore(":memory:"))
 
     auth_fail = svc._candidate_failure(UpstreamHttpError(401, "Rejected key my-real-amd-secret-9999 sk-abc12345"))
     assert auth_fail.error_class == ErrorClass.AUTH
@@ -308,7 +308,7 @@ def test_service_candidate_failure_drops_401_403_body_and_redacts_other_errors()
 def test_openai_endpoint_rejects_oversized_request_body(monkeypatch):
     monkeypatch.setattr(openai_api, "MAX_REQUEST_BODY_BYTES", 256)
     cfg = make_test_config()
-    store = InMemoryStateStore()
+    store = SqliteStateStore(":memory:")
     svc = GatewayService(cfg, make_test_resolver(), store)
     svc._adapters = {"amd": FakeAdapter("amd", script=[completion_body("ok")])}
     app = create_app(cfg, make_test_resolver(), store, service=svc)
@@ -341,7 +341,7 @@ async def test_chat_stream_caps_precommit_sse_buffer_and_falls_back(monkeypatch)
 
     monkeypatch.setattr(service_mod, "MAX_PRECOMMIT_SSE_EVENTS", 5)
     cfg = make_test_config()
-    store = InMemoryStateStore()
+    store = SqliteStateStore(":memory:")
     svc = GatewayService(cfg, make_test_resolver(), store)
     closed = {"runaway": False}
 

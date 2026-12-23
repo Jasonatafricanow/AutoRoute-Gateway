@@ -10,14 +10,14 @@ from gateway.app import create_app
 from gateway.domain.state import CredentialState, QuotaState, StateSubject
 from gateway.providers.base import UpstreamHttpError
 from gateway.service import GatewayService
-from gateway.state.store import InMemoryStateStore
+from gateway.state.sqlite import SqliteStateStore
 
 from .fakes import FakeAdapter, FakeStream, chunk, completion_body, make_test_config, make_test_resolver
 
 
 def _make_service(store=None):
     config = make_test_config()
-    store = store or InMemoryStateStore()
+    store = store or SqliteStateStore(":memory:")
     service = GatewayService(config, make_test_resolver(), store)
     # replace real adapters with fakes
     service._adapters = {
@@ -140,7 +140,7 @@ def test_stream_postcommit_failure_terminates_without_replay():
     assert "data: [DONE]" not in text
     assert service._adapters["modelscope"].calls == []
     # PARTIAL_STREAM_FAILURE recorded
-    events = store.events
+    events = store.route_events()
     assert any(e.get("action") == "partial_stream_failure" for e in events)
 
 
@@ -178,7 +178,7 @@ def test_auth_token_required_when_configured():
         server=ServerConfig(bind="127.0.0.1", port=8700, database_path=":memory:", auth_token="tok-123"),
         capability_matrix_path=None, codex_enabled=False, log_dir="logs",
     )
-    service = GatewayService(config, make_test_resolver(), InMemoryStateStore())
+    service = GatewayService(config, make_test_resolver(), SqliteStateStore(":memory:"))
     service._adapters = {"amd": FakeAdapter("amd", script=[completion_body("ok")])}
     app = create_app(config, make_test_resolver(), service.store, service=service)
     client = TestClient(app, client=("127.0.0.1", 50000))

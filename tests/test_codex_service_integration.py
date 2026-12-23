@@ -8,8 +8,8 @@ import pytest
 
 from gateway.config.loader import load_gateway_config
 from gateway.config.schema import _route
-from gateway.state import InMemoryStateStore
 from gateway.service import GatewayService
+from gateway.state import SqliteStateStore
 
 
 @pytest.mark.asyncio
@@ -27,7 +27,7 @@ async def test_chat_uses_executor_for_cli_candidate(monkeypatch, tmp_path):
     cfg.routes["gateway-fast"] = _route("gateway-fast", {"providers": [{"provider": "codex", "model": "codex-gpt"}]})
 
     monkeypatch.setenv("DSH_USER_STATE_DB", "ignored")
-    svc = GatewayService(cfg, resolver, store=InMemoryStateStore())
+    svc = GatewayService(cfg, resolver, store=SqliteStateStore(":memory:"))
 
     calls = {}
 
@@ -62,7 +62,7 @@ async def test_chat_executor_failure_becomes_adapter_error(monkeypatch):
         },
     )
     cfg.routes["gateway-fast"] = _route("gateway-fast", {"providers": [{"provider": "codex", "model": "codex-gpt"}]})
-    svc = GatewayService(cfg, resolver, store=InMemoryStateStore())
+    svc = GatewayService(cfg, resolver, store=SqliteStateStore(":memory:"))
 
     class FailingExecutor:
         async def execute(self, task):

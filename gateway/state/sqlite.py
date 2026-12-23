@@ -300,6 +300,11 @@ class SqliteStateStore:
                 ),
             )
 
+    def route_events(self) -> list[dict]:
+        with self._lock:
+            rows = self._conn.execute("SELECT * FROM route_events ORDER BY id").fetchall()
+        return list(map(dict, rows))
+
     # --- status endpoints ---
     def snapshot(self) -> dict:
         with self._lock:

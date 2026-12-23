@@ -1,6 +1,6 @@
-"""State layer: StateStore protocol, in-memory fake, SQLite implementation."""
+"""State layer: StateStore protocol and SQLite implementation."""
 
 from .sqlite import SqliteStateStore
-from .store import InMemoryStateStore, StateStore
+from .store import StateStore
 
-__all__ = ["SqliteStateStore", "InMemoryStateStore", "StateStore"]
+__all__ = ["SqliteStateStore", "StateStore"]
