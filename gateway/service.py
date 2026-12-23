@@ -12,26 +12,26 @@ Streaming commit semantics (§8):
 
 from __future__ import annotations
 
-import asyncio
 import json
 import logging
 import re
 import uuid
-from typing import Any, AsyncIterator, Iterable
+from collections.abc import AsyncIterator, Iterable
+from typing import Any
 
 from .config.schema import GatewayConfig, SecretResolver
-from .domain.capability import CapabilitySet, required_capabilities_from_request
 from .domain.candidate import RouteCandidate
+from .domain.capability import CapabilitySet, required_capabilities_from_request
 from .domain.model import ConcreteModel
-from .policy.error_classifier import ErrorClass, classify_error
 from .executors import chat_response_from_executor
+from .policy.error_classifier import ErrorClass, classify_error
 from .providers import AdapterError, ExecutorAdapter, ProviderAdapter, UpstreamHttpError
 from .providers.registry import build_adapter
 from .routing import (
     CandidateFailure,
     FallbackEngine,
     NoEligibleCandidateError,
-    UnknownVirtualModelError,
+    ScoredCandidate,
     build_candidates,
     capability_gate,
     score_candidates,
@@ -81,21 +81,13 @@ def _capabilities_from_payload(payload: dict) -> CapabilitySet:
 def _is_valid_chunk(event: dict) -> bool:
     """A 'valid downstream chunk' (§8): substantive content or tool call."""
     data = event.get("data")
-    if not isinstance(data, dict):
-        return False
-    if data.get("data") == "[DONE]":
+    if not isinstance(data, dict) or data.get("data") == "[DONE]":
         return False
     choices = data.get("choices")
     if not choices:
         return False
     delta = choices[0].get("delta") or {}
-    if delta.get("content"):
-        return True
-    if delta.get("tool_calls"):
-        return True
-    if delta.get("reasoning_content"):
-        return True
-    return False
+    return bool(delta.get("content") or delta.get("tool_calls") or delta.get("reasoning_content"))
 
 
 _BEARER_TOKEN_RE = re.compile(r"(?i)\bBearer\s+\S+")
@@ -120,37 +112,29 @@ def _sanitize(text: str, limit: int = 300, *, secrets: Iterable[str] | None = No
     return cleaned[:limit]
 
 
-class StreamHandle:
-    """Selected upstream stream with a buffered, validated prefix.
+async def _aclose_stream(events: AsyncIterator[dict] | None) -> None:
+    aclose = getattr(events, "aclose", None)
+    if aclose is not None:
+        await aclose()
 
-    Prefix events are not exposed until the service has observed either a
-    substantive chunk or a clean [DONE]. This preserves cross-provider
-    fallback when an upstream emits metadata/role events and then fails before
-    producing client-visible content.
+
+async def _buffer_until_commit(events: AsyncIterator[dict]) -> tuple[list[dict], bool]:
+    """Buffer prefix events until a clean [DONE] or the first substantive chunk.
+
+    Returns (buffered_events, terminated_by_done).
     """
-
-    def __init__(
-        self,
-        candidate: RouteCandidate,
-        events: AsyncIterator[dict],
-        buffered: list[dict],
-    ):
-        self.candidate = candidate
-        self._events = events
-        self._buffered = list(buffered)
-        self.committed = False
-
-    async def __aiter__(self) -> AsyncIterator[dict]:
-        for event in self._buffered:
-            if _is_valid_chunk(event):
-                self.committed = True
-            yield event
-        self._buffered.clear()
-
-        async for event in self._events:
-            if not self.committed and _is_valid_chunk(event):
-                self.committed = True
-            yield event
+    buffered: list[dict] = []
+    buffered_bytes = 0
+    while True:
+        event = await events.__anext__()
+        buffered.append(event)
+        buffered_bytes += len(json.dumps(event, ensure_ascii=False).encode("utf-8"))
+        if event.get("data") == "[DONE]":
+            return buffered, True
+        if _is_valid_chunk(event):
+            return buffered, False
+        if len(buffered) >= MAX_PRECOMMIT_SSE_EVENTS or buffered_bytes > MAX_PRECOMMIT_SSE_BYTES:
+            raise AdapterError("pre-commit SSE buffer limit exceeded")
 
 
 class GatewayService:
@@ -225,17 +209,42 @@ class GatewayService:
             return CandidateFailure(error_class, message=_sanitize(str(exc), secrets=secrets))
         return CandidateFailure(ErrorClass.SERVER, message=_sanitize(str(exc), secrets=secrets))
 
+    def _prepare_candidates(self, virtual_model: str, payload: dict) -> list[ScoredCandidate]:
+        required = _capabilities_from_payload(payload)
+        candidates = capability_gate(build_candidates(virtual_model, self.config), required)
+        if not candidates:
+            caps = sorted(c.value for c in required)
+            raise RequestValidationError(
+                f"no candidate satisfies required capabilities {caps} for {virtual_model!r}"
+            )
+        return score_candidates(candidates, self.store)
+
+    def _record_stream_event(
+        self,
+        request_id: str,
+        virtual_model: str,
+        attempt: int,
+        candidate: RouteCandidate,
+        error_class: str | None,
+        action: str,
+    ) -> None:
+        self.store.record_route_event(
+            {
+                "request_id": request_id,
+                "virtual_model": virtual_model,
+                "attempt": attempt,
+                "provider_id": candidate.provider_id,
+                "credential_id": candidate.credential_id,
+                "model": candidate.concrete_model.model_id,
+                "error_class": error_class,
+                "action": action,
+            }
+        )
+
     # --- main entry: non-stream ---
     async def chat(self, virtual_model: str, payload: dict) -> dict:
         request_id = str(uuid.uuid4())
-        required = _capabilities_from_payload(payload)
-        candidates = build_candidates(virtual_model, self.config)
-        candidates = capability_gate(candidates, required)
-        if not candidates:
-            raise RequestValidationError(
-                f"no candidate satisfies required capabilities {sorted(c.value for c in required)} for {virtual_model!r}"
-            )
-        scored = score_candidates(candidates, self.store)
+        scored = self._prepare_candidates(virtual_model, payload)
         holder: dict = {}
 
         async def attempt(candidate: RouteCandidate) -> dict:
@@ -266,161 +275,96 @@ class GatewayService:
         return holder["body"]
 
     # --- main entry: stream ---
+    async def _select_stream(
+        self,
+        request_id: str,
+        virtual_model: str,
+        payload: dict,
+        scored: list[ScoredCandidate],
+    ) -> tuple[RouteCandidate, list[dict], AsyncIterator[dict] | None, int]:
+        attempts = 0
+        for sc in scored:
+            candidate = sc.candidate
+            if not sc.usable or not self.fallback.is_eligible(candidate):
+                continue
+            if attempts >= self.fallback.hard_attempt_ceiling:
+                raise NoEligibleCandidateError(virtual_model, attempts)
+            attempts += 1
+
+            adapter = self.adapter_for(candidate)
+            secret = self._secret(candidate)
+            events: AsyncIterator[dict] | None = None
+            try:
+                events = adapter.chat_completions_stream(payload, secret, candidate.concrete_model.model_id)
+                buffered, done = await _buffer_until_commit(events)
+            except StopAsyncIteration:
+                await _aclose_stream(events)
+                self._record_stream_event(request_id, virtual_model, attempts, candidate, "server", "next_candidate")
+                continue
+            except Exception as exc:  # noqa: BLE001
+                await _aclose_stream(events)
+                # Buffered metadata has not reached the caller; safe to fall back.
+                failure = self._candidate_failure(exc, active_secrets=[secret])
+                self.fallback.record_failure(candidate, failure)
+                self._record_stream_event(
+                    request_id, virtual_model, attempts, candidate, failure.error_class.value, "next_candidate"
+                )
+                continue
+
+            if done:
+                await _aclose_stream(events)
+                return candidate, buffered, None, attempts
+            return candidate, buffered, events, attempts
+
+        raise NoEligibleCandidateError(virtual_model, attempts)
+
     async def chat_stream(
         self,
         virtual_model: str,
         payload: dict,
     ) -> AsyncIterator[dict]:
         request_id = str(uuid.uuid4())
-        required = _capabilities_from_payload(payload)
-        candidates = build_candidates(virtual_model, self.config)
-        candidates = capability_gate(candidates, required)
-        if not candidates:
-            raise RequestValidationError(
-                f"no candidate satisfies required capabilities "
-                f"{sorted(c.value for c in required)} for {virtual_model!r}"
-            )
+        scored = self._prepare_candidates(virtual_model, payload)
+        candidate, buffered, events, attempts = await self._select_stream(
+            request_id, virtual_model, payload, scored
+        )
 
-        scored = score_candidates(candidates, self.store)
-        selected: StreamHandle | None = None
-        attempts = 0
+        def _track(event: dict) -> dict:
+            if event.get("data") == "[DONE]":
+                self._record_stream_event(request_id, virtual_model, attempts, candidate, None, "success")
+            return event
 
-        for sc in scored:
-            candidate = sc.candidate
-            if not sc.usable or not self.fallback._eligible(candidate):  # noqa: SLF001
-                continue
+        for event in buffered:
+            yield _track(event)
+        if events is None:
+            return
 
-            if attempts >= self.fallback._policy.hard_attempt_ceiling:  # noqa: SLF001
-                raise NoEligibleCandidateError(virtual_model, attempts)
-            attempts += 1
-
-            adapter = self.adapter_for(candidate)
-            secret = self._secret(candidate)
-            buffered: list[dict] = []
-            buffered_bytes = 0
-            events: AsyncIterator[dict] | None = None
-
-            try:
-                events = adapter.chat_completions_stream(
-                    payload,
-                    secret,
-                    candidate.concrete_model.model_id,
-                )
-
-                while True:
-                    event = await events.__anext__()
-                    buffered.append(event)
-                    buffered_bytes += len(json.dumps(event, ensure_ascii=False).encode("utf-8"))
-
-                    # A clean terminal event is a successful (possibly empty)
-                    # stream. Otherwise wait for substantive output before
-                    # selecting this provider.
-                    if event.get("data") == "[DONE]" or _is_valid_chunk(event):
-                        selected = StreamHandle(candidate, events, buffered)
-                        break
-
-                    if len(buffered) >= MAX_PRECOMMIT_SSE_EVENTS or buffered_bytes > MAX_PRECOMMIT_SSE_BYTES:
-                        raise AdapterError("pre-commit SSE buffer limit exceeded")
-
-            except StopAsyncIteration:
-                aclose = getattr(events, "aclose", None)
-                if aclose is not None:
-                    await aclose()
-                self.store.record_route_event(
-                    {
-                        "request_id": request_id,
-                        "virtual_model": virtual_model,
-                        "attempt": attempts,
-                        "provider_id": candidate.provider_id,
-                        "credential_id": candidate.credential_id,
-                        "model": candidate.concrete_model.model_id,
-                        "error_class": "server",
-                        "action": "next_candidate",
-                    }
-                )
-                selected = None
-                continue
-            except Exception as exc:  # noqa: BLE001
-                aclose = getattr(events, "aclose", None)
-                if aclose is not None:
-                    await aclose()
-                # Buffered metadata has not reached the caller. This remains a
-                # pre-commit failure and may fall through to another provider.
-                failure = self._candidate_failure(exc, active_secrets=[secret])
-                self.fallback._apply_failure(candidate, failure)  # noqa: SLF001
-                self.store.record_route_event(
-                    {
-                        "request_id": request_id,
-                        "virtual_model": virtual_model,
-                        "attempt": attempts,
-                        "provider_id": candidate.provider_id,
-                        "credential_id": candidate.credential_id,
-                        "model": candidate.concrete_model.model_id,
-                        "error_class": failure.error_class.value,
-                        "action": "next_candidate",
-                    }
-                )
-                selected = None
-                continue
-
-            if selected is not None:
-                break
-
-        if selected is None:
-            raise NoEligibleCandidateError(virtual_model, attempts)
-
+        # A substantive chunk has already been yielded; any upstream failure
+        # from here on is post-commit (§8) and must terminate without replay.
         try:
-            async for event in selected:
-                if event.get("data") == "[DONE]":
-                    self.store.record_route_event(
-                        {
-                            "request_id": request_id,
-                            "virtual_model": virtual_model,
-                            "attempt": attempts,
-                            "provider_id": selected.candidate.provider_id,
-                            "credential_id": selected.candidate.credential_id,
-                            "model": selected.candidate.concrete_model.model_id,
-                            "error_class": None,
-                            "action": "success",
-                        }
-                    )
-                yield event
+            async for event in events:
+                yield _track(event)
         except Exception as exc:  # noqa: BLE001
             failure = self._candidate_failure(exc)
-            action = (
-                "partial_stream_failure"
-                if selected.committed
-                else "next_candidate"
-            )
             log.warning(
-                "stream failure request=%s provider=%s key=%s model=%s "
-                "committed=%s error=%s",
+                "stream failure request=%s provider=%s key=%s model=%s error=%s",
                 request_id,
-                selected.candidate.provider_id,
-                selected.candidate.credential_id,
-                selected.candidate.concrete_model.model_id,
-                selected.committed,
+                candidate.provider_id,
+                candidate.credential_id,
+                candidate.concrete_model.model_id,
                 failure.error_class.value,
             )
-            self.store.record_route_event(
-                {
-                    "request_id": request_id,
-                    "virtual_model": virtual_model,
-                    "attempt": attempts,
-                    "provider_id": selected.candidate.provider_id,
-                    "credential_id": selected.candidate.credential_id,
-                    "model": selected.candidate.concrete_model.model_id,
-                    "error_class": failure.error_class.value,
-                    "action": action,
-                }
-            )
-            if selected.committed:
-                raise PartialStreamFailure(failure.error_class) from exc
-            raise NoEligibleCandidateError(
+            self._record_stream_event(
+                request_id,
                 virtual_model,
                 attempts,
-                failure.error_class,
-            ) from exc
+                candidate,
+                failure.error_class.value,
+                "partial_stream_failure",
+            )
+            raise PartialStreamFailure(failure.error_class) from exc
+        finally:
+            await _aclose_stream(events)
 
     # --- models / status ---
     def list_virtual_models(self) -> list[dict]:
@@ -444,8 +388,10 @@ class GatewayService:
                 "keys": [],
             }
             for k in pc.keys:
-                subject_key = (pid, k.id, None)
-                cred_rows = [r for r in snapshot["credential"] if r["provider_id"] == pid and r["credential_id"] == k.id]
+                cred_rows = [
+                    r for r in snapshot["credential"]
+                    if r["provider_id"] == pid and r["credential_id"] == k.id
+                ]
                 provider_info["keys"].append(
                     {
                         "id": k.id,

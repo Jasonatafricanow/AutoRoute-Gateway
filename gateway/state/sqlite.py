@@ -17,14 +17,14 @@ from __future__ import annotations
 import json
 import sqlite3
 import threading
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 
 from ..domain.state import CredentialState, HealthState, QuotaState, StateSubject
 
 
 def _now() -> str:
-    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+    return datetime.now(UTC).isoformat(timespec="seconds")
 
 
 def _parse_dt(value: str | None) -> datetime | None:
@@ -148,18 +148,39 @@ class SqliteStateStore:
                 """
             )
 
+    def _health_row(self, subject: StateSubject) -> sqlite3.Row | None:
+        model = _scope_key(subject.concrete_model)
+        scopes = ((subject.provider_id, model), (subject.provider_id, "")) if model else ((subject.provider_id, ""),)
+        for params in scopes:
+            row = self._conn.execute(
+                "SELECT state, cooldown_until FROM provider_health WHERE provider_id=? AND model=?",
+                params,
+            ).fetchone()
+            if row is not None:
+                return row
+        return None
+
+    def _quota_row(self, subject: StateSubject) -> sqlite3.Row | None:
+        cred = _scope_key(subject.credential_id)
+        model = _scope_key(subject.concrete_model)
+        scopes: list[tuple[str, str, str]] = [(subject.provider_id, cred, model)]
+        if model:
+            scopes.append((subject.provider_id, cred, ""))
+        if cred:
+            scopes.append((subject.provider_id, "", ""))
+        for params in scopes:
+            row = self._conn.execute(
+                "SELECT state, cooldown_until FROM quota_state WHERE provider_id=? AND credential_id=? AND model=?",
+                params,
+            ).fetchone()
+            if row is not None:
+                return row
+        return None
+
     # --- health ---
     def get_health(self, subject: StateSubject) -> HealthState:
         with self._lock:
-            row = self._conn.execute(
-                "SELECT state FROM provider_health WHERE provider_id=? AND model=?",
-                (subject.provider_id, _scope_key(subject.concrete_model)),
-            ).fetchone()
-            if row is None and subject.concrete_model is not None:
-                row = self._conn.execute(
-                    "SELECT state FROM provider_health WHERE provider_id=? AND model=''",
-                    (subject.provider_id,),
-                ).fetchone()
+            row = self._health_row(subject)
         return HealthState(row["state"]) if row else HealthState.UNKNOWN
 
     def set_health(self, subject, state, reason="", cooldown_until=None):
@@ -185,31 +206,15 @@ class SqliteStateStore:
     # --- quota ---
     def get_quota(self, subject: StateSubject) -> QuotaState:
         with self._lock:
-            row = self._conn.execute(
-                "SELECT state FROM quota_state WHERE provider_id=? AND credential_id=? AND model=?",
-                (
-                    subject.provider_id,
-                    _scope_key(subject.credential_id),
-                    _scope_key(subject.concrete_model),
-                ),
-            ).fetchone()
-            if row is None and (subject.credential_id is not None or subject.concrete_model is not None):
-                row = self._conn.execute(
-                    "SELECT state FROM quota_state WHERE provider_id=? AND credential_id=? AND model=''",
-                    (subject.provider_id, _scope_key(subject.credential_id)),
-                ).fetchone()
-            if row is None and subject.credential_id is not None:
-                row = self._conn.execute(
-                    "SELECT state FROM quota_state WHERE provider_id=? AND credential_id='' AND model=''",
-                    (subject.provider_id,),
-                ).fetchone()
+            row = self._quota_row(subject)
         return QuotaState(row["state"]) if row else QuotaState.UNKNOWN
 
     def set_quota(self, subject, state, reason="", cooldown_until=None):
         with self._lock, self._conn:
             self._conn.execute(
                 """
-                INSERT INTO quota_state (provider_id, credential_id, model, state, reason, observed_at, cooldown_until, updated_at)
+                INSERT INTO quota_state
+                    (provider_id, credential_id, model, state, reason, observed_at, cooldown_until, updated_at)
                 VALUES (?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT (provider_id, credential_id, model) DO UPDATE SET
                     state=excluded.state, reason=excluded.reason,
@@ -252,43 +257,32 @@ class SqliteStateStore:
     # --- cooldown ---
     def get_cooldown(self, subject: StateSubject) -> datetime | None:
         with self._lock:
-            h = self._conn.execute(
-                "SELECT cooldown_until FROM provider_health WHERE provider_id=? AND model=?",
-                (subject.provider_id, _scope_key(subject.concrete_model)),
-            ).fetchone()
-            if h is None and subject.concrete_model is not None:
-                h = self._conn.execute(
-                    "SELECT cooldown_until FROM provider_health WHERE provider_id=? AND model=''",
-                    (subject.provider_id,),
-                ).fetchone()
-            q = self._conn.execute(
-                "SELECT cooldown_until FROM quota_state WHERE provider_id=? AND credential_id=? AND model=?",
-                (
-                    subject.provider_id,
-                    _scope_key(subject.credential_id),
-                    _scope_key(subject.concrete_model),
-                ),
-            ).fetchone()
-            if q is None and (subject.credential_id is not None or subject.concrete_model is not None):
-                q = self._conn.execute(
-                    "SELECT cooldown_until FROM quota_state WHERE provider_id=? AND credential_id=? AND model=''",
-                    (subject.provider_id, _scope_key(subject.credential_id)),
-                ).fetchone()
-            if q is None and subject.credential_id is not None:
-                q = self._conn.execute(
-                    "SELECT cooldown_until FROM quota_state WHERE provider_id=? AND credential_id='' AND model=''",
-                    (subject.provider_id,),
-                ).fetchone()
-        times = [t for row in (h, q) if row for t in [_parse_dt(row["cooldown_until"])] if t]
+            rows = (self._health_row(subject), self._quota_row(subject))
+        times = [t for row in rows if row and (t := _parse_dt(row["cooldown_until"]))]
         return max(times) if times else None
 
     # --- route events ---
     def record_route_event(self, event: dict) -> None:
+        known = {
+            "ts",
+            "request_id",
+            "virtual_model",
+            "attempt",
+            "provider_id",
+            "credential_id",
+            "model",
+            "error_class",
+            "action",
+            "latency_ms",
+        }
+        extra = json.dumps({k: v for k, v in event.items() if k not in known}, ensure_ascii=False)
         with self._lock, self._conn:
             self._conn.execute(
                 """
-                INSERT INTO route_events
-                    (ts, request_id, virtual_model, attempt, provider_id, credential_id, model, error_class, action, latency_ms, extra)
+                INSERT INTO route_events (
+                    ts, request_id, virtual_model, attempt, provider_id,
+                    credential_id, model, error_class, action, latency_ms, extra
+                )
                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
@@ -302,7 +296,7 @@ class SqliteStateStore:
                     event.get("error_class"),
                     event.get("action"),
                     event.get("latency_ms"),
-                    json.dumps({k: v for k, v in event.items() if k not in ("ts", "request_id", "virtual_model", "attempt", "provider_id", "credential_id", "model", "error_class", "action", "latency_ms")}, ensure_ascii=False),
+                    extra,
                 ),
             )
 
@@ -321,7 +315,12 @@ class SqliteStateStore:
                     "SELECT * FROM quota_state ORDER BY provider_id, credential_id, model"
                 ).fetchall()
             ]
-            credential = [dict(r) for r in self._conn.execute("SELECT * FROM credential_state ORDER BY provider_id, credential_id").fetchall()]
+            credential = [
+                dict(r)
+                for r in self._conn.execute(
+                    "SELECT * FROM credential_state ORDER BY provider_id, credential_id"
+                ).fetchall()
+            ]
         return {"health": health, "quota": quota, "credential": credential}
 
     def close(self) -> None:

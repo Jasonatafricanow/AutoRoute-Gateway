@@ -1,61 +1,26 @@
-"""Concrete provider adapters.
+"""Concrete provider adapter registry (§12).
 
-amd / modelscope / opencode are OpenAI-compatible surface providers (share
-openai_compatible.py base, §12). Endpoints and models come from gateway.yaml —
-no hard-coded endpoints or keys (§10/§14). gemini is a standalone adapter
-(Phase 2; capability manifest explicitly declared, §12).
+Endpoints and models come from gateway.yaml — no hard-coded endpoints or keys
+(§10/§14). gemini is a standalone adapter with explicit capability declarations.
 """
 
 from __future__ import annotations
 
-from typing import Protocol
+from collections.abc import Callable
 
 from ..domain.model import ConcreteModel
 from .base import ProviderAdapter
+from .gemini import GeminiAdapter
+from .openai_compatible import OpenAiCompatibleAdapter
 
-
-class AdapterFactory(Protocol):
-    def __call__(self, provider_id: str, base_url: str, models: list[ConcreteModel]) -> ProviderAdapter: ...
-
-
-class AmdAdapterFactory:
-    @staticmethod
-    def create(provider_id: str, base_url: str, models: list[ConcreteModel]) -> ProviderAdapter:
-        from .openai_compatible import OpenAiCompatibleAdapter
-
-        return OpenAiCompatibleAdapter(provider_id, base_url, models)
-
-
-class ModelScopeAdapterFactory:
-    @staticmethod
-    def create(provider_id: str, base_url: str, models: list[ConcreteModel]) -> ProviderAdapter:
-        from .openai_compatible import OpenAiCompatibleAdapter
-
-        return OpenAiCompatibleAdapter(provider_id, base_url, models)
-
-
-class OpenCodeAdapterFactory:
-    @staticmethod
-    def create(provider_id: str, base_url: str, models: list[ConcreteModel]) -> ProviderAdapter:
-        from .openai_compatible import OpenAiCompatibleAdapter
-
-        return OpenAiCompatibleAdapter(provider_id, base_url, models)
-
-
-class GeminiAdapterFactory:
-    @staticmethod
-    def create(provider_id: str, base_url: str, models: list[ConcreteModel]) -> ProviderAdapter:
-        from .gemini import GeminiAdapter
-
-        return GeminiAdapter(provider_id, base_url, models)
-
+AdapterFactory = Callable[[str, str, list[ConcreteModel]], ProviderAdapter]
 
 ADAPTER_FACTORIES: dict[str, AdapterFactory] = {
-    "openai_compatible": AmdAdapterFactory.create,
-    "amd": AmdAdapterFactory.create,
-    "modelscope": ModelScopeAdapterFactory.create,
-    "opencode": OpenCodeAdapterFactory.create,
-    "gemini": GeminiAdapterFactory.create,
+    "openai_compatible": OpenAiCompatibleAdapter,
+    "amd": OpenAiCompatibleAdapter,
+    "modelscope": OpenAiCompatibleAdapter,
+    "opencode": OpenAiCompatibleAdapter,
+    "gemini": GeminiAdapter,
 }
 
 

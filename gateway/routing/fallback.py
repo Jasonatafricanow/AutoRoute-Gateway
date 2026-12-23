@@ -16,7 +16,7 @@ from __future__ import annotations
 
 import time
 from dataclasses import dataclass, field
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 
 from ..domain.candidate import RouteCandidate
 from ..domain.state import CredentialState, HealthState, QuotaState, StateSubject
@@ -30,7 +30,9 @@ class NoEligibleCandidateError(RuntimeError):
     """All candidates were tried (or became ineligible) without success."""
 
     def __init__(self, virtual_model: str, attempts: int, last_error: ErrorClass | None = None):
-        super().__init__(f"no eligible candidate left for {virtual_model!r} after {attempts} attempts (last error: {last_error})")
+        super().__init__(
+            f"no eligible candidate left for {virtual_model!r} after {attempts} attempts (last error: {last_error})"
+        )
         self.virtual_model = virtual_model
         self.attempts = attempts
         self.last_error = last_error
@@ -92,13 +94,17 @@ class FallbackEngine:
             concrete_model=candidate.concrete_model.model_id,
         )
 
+    @property
+    def hard_attempt_ceiling(self) -> int:
+        return self._policy.hard_attempt_ceiling
+
     def _now(self) -> datetime:
-        return datetime.now(timezone.utc)
+        return datetime.now(UTC)
 
     def _cooldown(self, seconds: float, extra: float = 0.0) -> datetime:
         return self._now() + timedelta(seconds=seconds + extra)
 
-    def _eligible(self, candidate: RouteCandidate) -> bool:
+    def is_eligible(self, candidate: RouteCandidate) -> bool:
         subj = self.subject(candidate)
         health = self._store.get_health(subj)
         quota = self._store.get_quota(subj)
@@ -114,7 +120,7 @@ class FallbackEngine:
             return False
         return True
 
-    def _apply_failure(self, candidate: RouteCandidate, failure: CandidateFailure) -> None:
+    def record_failure(self, candidate: RouteCandidate, failure: CandidateFailure) -> None:
         subj = self.subject(candidate)
         provider_subj = StateSubject(provider_id=candidate.provider_id)
         provider_model_subj = StateSubject(
@@ -171,7 +177,24 @@ class FallbackEngine:
         # success observation: provider+model scope is healthy (§9 scope isolation)
         self._store.set_health(subj, HealthState.HEALTHY, reason="success")
 
-    async def run(self, virtual_model: str, scored: list[ScoredCandidate], attempt_fn, request_id: str = "") -> FallbackResult:
+    def _record_event(
+        self,
+        events: list[dict],
+        request_id: str,
+        virtual_model: str,
+        candidate: RouteCandidate,
+        attempt: int,
+        error_class: ErrorClass | None,
+        action: str,
+        latency: float,
+    ) -> None:
+        ev = self._event(request_id, virtual_model, candidate, attempt, error_class, action, latency)
+        events.append(ev)
+        self._store.record_route_event(ev)
+
+    async def run(
+        self, virtual_model: str, scored: list[ScoredCandidate], attempt_fn, request_id: str = ""
+    ) -> FallbackResult:
         """Attempt candidates in order. attempt_fn(candidate) -> result or raises CandidateFailure."""
         events: list[dict] = []
         attempts = 0
@@ -180,7 +203,7 @@ class FallbackEngine:
 
         for sc in scored:
             candidate = sc.candidate
-            if not sc.usable or not self._eligible(candidate):
+            if not sc.usable or not self.is_eligible(candidate):
                 continue
             per_candidate_retries = 0
             while True:
@@ -191,10 +214,11 @@ class FallbackEngine:
                 attempts += 1
                 start = self._clock()
                 try:
-                    result = await attempt_fn(candidate)
+                    await attempt_fn(candidate)
                     self._apply_success(candidate)
-                    events.append(self._event(request_id, virtual_model, candidate, attempts, None, "success", self._clock() - start))
-                    self._store.record_route_event(events[-1])
+                    self._record_event(
+                        events, request_id, virtual_model, candidate, attempts, None, "success", self._clock() - start
+                    )
                     return FallbackResult(
                         success=True, virtual_model=virtual_model, candidate=candidate,
                         attempts=attempts, fallback_count=fallback_count, events=events,
@@ -203,17 +227,21 @@ class FallbackEngine:
                     latency = self._clock() - start
                     if failure.committed:
                         # §8: STREAM_COMMITTED — terminate, no cross-provider replay
-                        events.append(self._event(request_id, virtual_model, candidate, attempts, failure.error_class, "stop_committed_stream", latency))
-                        self._store.record_route_event(events[-1])
+                        self._record_event(
+                            events, request_id, virtual_model, candidate, attempts,
+                            failure.error_class, "stop_committed_stream", latency,
+                        )
                         return FallbackResult(
                             success=False, virtual_model=virtual_model, candidate=candidate,
                             attempts=attempts, fallback_count=fallback_count, events=events,
                             error_class=failure.error_class, partial_stream_failure=True,
                         )
-                    self._apply_failure(candidate, failure)
+                    self.record_failure(candidate, failure)
                     action = next_action(failure.error_class, per_candidate_retries, self._policy)
-                    events.append(self._event(request_id, virtual_model, candidate, attempts, failure.error_class, action.value, latency))
-                    self._store.record_route_event(events[-1])
+                    self._record_event(
+                        events, request_id, virtual_model, candidate, attempts,
+                        failure.error_class, action.value, latency,
+                    )
                     last_error = failure.error_class
                     if action == FallbackAction.RETRY_SAME_CANDIDATE:
                         per_candidate_retries += 1
@@ -223,21 +251,31 @@ class FallbackEngine:
                         self._policy.route_candidate_limit is not None
                         and fallback_count >= self._policy.route_candidate_limit
                     ):
-                        raise NoEligibleCandidateError(virtual_model, attempts, last_error)
+                        raise NoEligibleCandidateError(virtual_model, attempts, last_error) from failure
                     break
                 except Exception as exc:  # noqa: BLE001 — attempt_fn contract breach is treated as server-class
                     latency = self._clock() - start
                     failure = CandidateFailure(ErrorClass.SERVER, message=str(exc)[:200])
-                    self._apply_failure(candidate, failure)
-                    events.append(self._event(request_id, virtual_model, candidate, attempts, ErrorClass.SERVER, "next_candidate", latency))
-                    self._store.record_route_event(events[-1])
+                    self.record_failure(candidate, failure)
+                    self._record_event(
+                        events, request_id, virtual_model, candidate, attempts,
+                        ErrorClass.SERVER, "next_candidate", latency,
+                    )
                     last_error = ErrorClass.SERVER
                     fallback_count += 1
                     break
         raise NoEligibleCandidateError(virtual_model, attempts, last_error)
 
     @staticmethod
-    def _event(request_id: str, virtual_model: str, candidate: RouteCandidate, attempt: int, error_class: ErrorClass | None, action: str, latency: float) -> dict:
+    def _event(
+        request_id: str,
+        virtual_model: str,
+        candidate: RouteCandidate,
+        attempt: int,
+        error_class: ErrorClass | None,
+        action: str,
+        latency: float,
+    ) -> dict:
         return {
             "request_id": request_id,
             "virtual_model": virtual_model,
