@@ -9,13 +9,14 @@ undelared until the Gate B2 smoke test proves them.
 from __future__ import annotations
 
 import json
-from typing import Any, AsyncIterator
+from collections.abc import AsyncIterator
+from typing import Any
 
 import httpx
 
 from ..domain.capability import Capability, CapabilitySet
 from ..domain.model import ConcreteModel
-from ..domain.state import HealthState, QuotaInfo
+from ..domain.state import HealthState
 from .base import AdapterError, ChatPayload, ProviderAdapter, UpstreamHttpError
 
 
@@ -141,9 +142,6 @@ class GeminiAdapter(ProviderAdapter):
             return HealthState.HEALTHY if resp.status_code == 200 else HealthState.DOWN
         except httpx.HTTPError:
             return HealthState.DOWN
-
-    async def quota_info(self, credential_secret: str) -> QuotaInfo | None:
-        return None
 
     async def aclose(self) -> None:
         if self._client is not None:

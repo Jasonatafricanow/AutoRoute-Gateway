@@ -1,22 +1,10 @@
-"""Virtual model and concrete model entities (§3/§4)."""
+"""Concrete model entity (§3/§4)."""
 
 from __future__ import annotations
 
 from dataclasses import dataclass
 
 from .capability import CapabilitySet
-
-
-@dataclass(frozen=True)
-class VirtualModel:
-    """Policy intent exposed to consumers (e.g. gateway-fast / gateway-deep).
-
-    A VirtualModel is NOT a concrete model and NOT a capability requirement.
-    """
-
-    name: str
-    #: ordered provider picks, each with a concrete model per provider
-    description: str = ""
 
 
 @dataclass(frozen=True)

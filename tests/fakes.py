@@ -4,14 +4,14 @@ from __future__ import annotations
 
 import os
 import uuid
+from collections.abc import AsyncIterator
 from pathlib import Path
-from typing import AsyncIterator
 
 from gateway.config.schema import SecretResolver, gateway_config_from_dict
 from gateway.domain.capability import CapabilitySet
 from gateway.domain.model import ConcreteModel
-from gateway.domain.state import HealthState, QuotaInfo
-from gateway.providers.base import ProviderAdapter, UpstreamHttpError
+from gateway.domain.state import HealthState
+from gateway.providers.base import ProviderAdapter
 
 
 def workdir(name: str) -> Path:
@@ -73,9 +73,6 @@ class FakeAdapter(ProviderAdapter):
 
     async def probe(self, credential_secret: str) -> HealthState:
         return HealthState.HEALTHY
-
-    async def quota_info(self, credential_secret: str) -> QuotaInfo | None:
-        return None
 
 
 class FakeStream:

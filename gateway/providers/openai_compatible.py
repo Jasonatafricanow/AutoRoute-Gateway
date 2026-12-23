@@ -8,24 +8,14 @@ speaks OpenAI wire protocol.
 from __future__ import annotations
 
 import json
-from typing import Any, AsyncIterator
+from collections.abc import AsyncIterator
 
 import httpx
 
-from ..domain.capability import Capability, CapabilitySet
+from ..domain.capability import CapabilitySet
 from ..domain.model import ConcreteModel
-from ..domain.state import HealthState, QuotaInfo
+from ..domain.state import HealthState
 from .base import AdapterError, ChatPayload, ProviderAdapter, UpstreamHttpError
-
-#: headers that map to HEADER_DERIVED quota observations (§11)
-_RATE_LIMIT_HEADERS = (
-    "x-ratelimit-remaining",
-    "x-ratelimit-limit",
-    "x-ratelimit-reset",
-    "x-ratelimit-remaining-requests",
-    "x-ratelimit-limit-requests",
-    "retry-after",
-)
 
 
 class OpenAiCompatibleAdapter(ProviderAdapter):
@@ -130,33 +120,10 @@ class OpenAiCompatibleAdapter(ProviderAdapter):
         except AdapterError:
             return HealthState.DOWN
 
-    async def quota_info(self, credential_secret: str) -> QuotaInfo | None:
-        """HEADER_DERIVED observation from x-ratelimit-* / retry-after (§11)."""
-        try:
-            resp = await self._http().get(self.models_url, headers=self._headers(credential_secret))
-        except httpx.HTTPError:
-            return None
-        found: dict[str, Any] = {}
-        for name in _RATE_LIMIT_HEADERS:
-            if name in resp.headers:
-                found[name] = resp.headers[name]
-        if not found:
-            return QuotaInfo(level="UNKNOWN")
-        remaining = _as_int(found.get("x-ratelimit-remaining") or found.get("x-ratelimit-remaining-requests"))
-        limit = _as_int(found.get("x-ratelimit-limit") or found.get("x-ratelimit-limit-requests"))
-        return QuotaInfo(level="HEADER_DERIVED", remaining=remaining, limit=limit, raw=found)
-
     async def aclose(self) -> None:
         if self._client is not None:
             await self._client.aclose()
             self._client = None
-
-
-def _as_int(value: Any) -> int | None:
-    try:
-        return int(str(value).split(";")[0])
-    except (TypeError, ValueError):
-        return None
 
 
 async def _iter_sse_events(resp: httpx.Response) -> AsyncIterator[dict]:

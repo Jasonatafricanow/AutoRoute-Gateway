@@ -11,10 +11,8 @@ Frozen decisions:
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
-from datetime import datetime
+from dataclasses import dataclass
 from enum import Enum
-from typing import Literal
 
 
 class HealthState(str, Enum):
@@ -69,41 +67,3 @@ class StateSubject:
         if self.concrete_model:
             parts.append(f"model={self.concrete_model}")
         return "/".join(parts)
-
-
-@dataclass
-class StateObservation:
-    """One observation applied to a StateSubject."""
-
-    subject: StateSubject
-    observed_at: datetime = field(default_factory=lambda: datetime.now().astimezone())
-    reason: str = ""
-    #: optional cooldown until timestamp (health / rate-limit cooldowns)
-    cooldown_until: datetime | None = None
-
-
-@dataclass
-class HealthObservation(StateObservation):
-    state: HealthState = HealthState.UNKNOWN
-
-
-@dataclass
-class QuotaObservation(StateObservation):
-    state: QuotaState = QuotaState.UNKNOWN
-    reset_policy: ResetPolicy = ResetPolicy()
-
-
-@dataclass
-class CredentialObservation(StateObservation):
-    state: CredentialState = CredentialState.ENABLED
-
-
-@dataclass(frozen=True)
-class QuotaInfo:
-    """Result of ProviderAdapter.quota_info() (§11 quota sensor levels)."""
-
-    level: Literal["EXACT", "HEADER_DERIVED", "LOCALLY_ESTIMATED", "ERROR_INFERRED", "UNKNOWN"] = "UNKNOWN"
-    remaining: int | None = None
-    limit: int | None = None
-    reset_at: datetime | None = None
-    raw: dict = field(default_factory=dict)

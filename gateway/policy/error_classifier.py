@@ -130,16 +130,3 @@ def classify_error(status: int | None, body_text: str = "", headers: dict[str, s
     if status is None:
         return ErrorClass.NETWORK
     return ErrorClass.UNKNOWN
-
-
-def remediation_suggestion(error_class: ErrorClass) -> str:
-    return {
-        ErrorClass.AUTH: "API Key 无效或权限不足，该 credential 将被标记 AUTH_ERROR 并切换下一个候选。",
-        ErrorClass.QUOTA: "额度不足或已耗尽，该 scope 将被标记 EXHAUSTED 并按 reset_policy 探测恢复。",
-        ErrorClass.RATE_LIMIT: "触发短期限流，该 scope 进入 cooldown，稍后自动重新入池。",
-        ErrorClass.MODEL_NOT_FOUND: "该 provider/model 组合不存在，候选失效并切换下一个候选。",
-        ErrorClass.NETWORK: "网络连接失败，provider 健康度降级并切换下一个候选。",
-        ErrorClass.TOKEN_LIMIT: "请求超过 token 限制，允许同候选重试后切换下一个候选。",
-        ErrorClass.SERVER: "上游服务异常，切换下一个候选。",
-        ErrorClass.UNKNOWN: "未知错误，切换下一个候选。",
-    }[error_class]

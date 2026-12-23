@@ -7,7 +7,6 @@ Tables:
                     cooldown_until, reason, updated_at)
   route_events     (request_id, virtual_model, attempt, provider_id,
                     credential_id, model, error_class, action, latency_ms, ts)
-  usage_daily      (optional, §14)
 
 Rows are keyed by scope (provider_id / +credential_id / +model) — key1
 exhaustion can never mark the whole provider EXHAUSTED (§9 P0-3).
@@ -105,15 +104,6 @@ class SqliteStateStore:
                     extra TEXT
                 );
                 CREATE INDEX IF NOT EXISTS idx_route_events_req ON route_events (request_id);
-                CREATE TABLE IF NOT EXISTS usage_daily (
-                    day TEXT NOT NULL,
-                    provider_id TEXT NOT NULL,
-                    credential_id TEXT,
-                    requests INTEGER NOT NULL DEFAULT 0,
-                    tokens_in INTEGER NOT NULL DEFAULT 0,
-                    tokens_out INTEGER NOT NULL DEFAULT 0,
-                    PRIMARY KEY (day, provider_id, credential_id)
-                );
                 """
             )
 
@@ -314,19 +304,6 @@ class SqliteStateStore:
                     event.get("latency_ms"),
                     json.dumps({k: v for k, v in event.items() if k not in ("ts", "request_id", "virtual_model", "attempt", "provider_id", "credential_id", "model", "error_class", "action", "latency_ms")}, ensure_ascii=False),
                 ),
-            )
-
-    # --- usage ---
-    def add_usage(self, day: str, provider_id: str, credential_id: str | None, tokens_in: int = 0, tokens_out: int = 0) -> None:
-        with self._lock, self._conn:
-            self._conn.execute(
-                """
-                INSERT INTO usage_daily (day, provider_id, credential_id, requests, tokens_in, tokens_out)
-                VALUES (?, ?, ?, 1, ?, ?)
-                ON CONFLICT (day, provider_id, credential_id) DO UPDATE SET
-                    requests=requests+1, tokens_in=tokens_in+excluded.tokens_in, tokens_out=tokens_out+excluded.tokens_out
-                """,
-                (day, provider_id, credential_id, tokens_in, tokens_out),
             )
 
     # --- status endpoints ---

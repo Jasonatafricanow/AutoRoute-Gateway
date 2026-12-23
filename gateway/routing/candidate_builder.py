@@ -8,24 +8,11 @@ from __future__ import annotations
 
 from ..config.schema import GatewayConfig
 from ..domain.candidate import RouteCandidate
-from ..domain.credential import Credential
 from ..domain.model import ConcreteModel
-from ..domain.provider import Provider
 
 
 class UnknownVirtualModelError(RuntimeError):
     pass
-
-
-def _provider_entity(pid: str, cfg: GatewayConfig) -> Provider:
-    pc = cfg.providers[pid]
-    return Provider(
-        provider_id=pc.id,
-        kind=pc.type,  # type: ignore[arg-type]
-        base_url=pc.base_url,
-        enabled=pc.enabled,
-        options=pc.options,
-    )
 
 
 def build_candidates(virtual_model_name: str, config: GatewayConfig) -> list[RouteCandidate]:
@@ -44,7 +31,6 @@ def build_candidates(virtual_model_name: str, config: GatewayConfig) -> list[Rou
         model_cfg = pc.model(step.model)
         if model_cfg is None:
             continue
-        provider = _provider_entity(pc.id, config)
         concrete = ConcreteModel(
             model_id=model_cfg.id,
             provider_id=pc.id,
@@ -73,7 +59,7 @@ def build_candidates(virtual_model_name: str, config: GatewayConfig) -> list[Rou
                     credential_id=key_cfg.id,
                     concrete_model=concrete,
                     capabilities=model_cfg.capabilities,
-                    executor_type=provider.executor_type,
+                    executor_type="api",
                     credential_priority=key_cfg.priority,
                     reserve=key_cfg.reserve,
                 )

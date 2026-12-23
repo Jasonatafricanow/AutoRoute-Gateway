@@ -8,11 +8,12 @@ A RouteCandidate resolves to executor_type = api | cli.
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
-from typing import Any, AsyncIterator, Protocol
+from collections.abc import AsyncIterator
+from typing import Any
 
 from ..domain.capability import CapabilitySet
 from ..domain.model import ConcreteModel
-from ..domain.state import HealthState, QuotaInfo
+from ..domain.state import HealthState
 
 ChatPayload = dict[str, Any]
 
@@ -54,9 +55,6 @@ class ProviderAdapter(ABC):
 
     @abstractmethod
     async def probe(self, credential_secret: str) -> HealthState: ...
-
-    @abstractmethod
-    async def quota_info(self, credential_secret: str) -> QuotaInfo | None: ...
 
 
 class ExecutorAdapter(ABC):
