@@ -310,6 +310,9 @@ class GatewayService:
                     request_id, virtual_model, attempts, candidate, failure.error_class.value, "next_candidate"
                 )
                 continue
+            except BaseException:
+                await _aclose_stream(events)
+                raise
 
             if done:
                 await _aclose_stream(events)
@@ -334,35 +337,36 @@ class GatewayService:
                 self._record_stream_event(request_id, virtual_model, attempts, candidate, None, "success")
             return event
 
-        for event in buffered:
-            yield _track(event)
-        if events is None:
-            return
-
-        # A substantive chunk has already been yielded; any upstream failure
-        # from here on is post-commit (§8) and must terminate without replay.
         try:
-            async for event in events:
+            for event in buffered:
                 yield _track(event)
-        except Exception as exc:  # noqa: BLE001
-            failure = self._candidate_failure(exc)
-            log.warning(
-                "stream failure request=%s provider=%s key=%s model=%s error=%s",
-                request_id,
-                candidate.provider_id,
-                candidate.credential_id,
-                candidate.concrete_model.model_id,
-                failure.error_class.value,
-            )
-            self._record_stream_event(
-                request_id,
-                virtual_model,
-                attempts,
-                candidate,
-                failure.error_class.value,
-                "partial_stream_failure",
-            )
-            raise PartialStreamFailure(failure.error_class) from exc
+            if events is None:
+                return
+
+            # A substantive chunk has already been yielded; any upstream failure
+            # from here on is post-commit (§8) and must terminate without replay.
+            try:
+                async for event in events:
+                    yield _track(event)
+            except Exception as exc:  # noqa: BLE001
+                failure = self._candidate_failure(exc)
+                log.warning(
+                    "stream failure request=%s provider=%s key=%s model=%s error=%s",
+                    request_id,
+                    candidate.provider_id,
+                    candidate.credential_id,
+                    candidate.concrete_model.model_id,
+                    failure.error_class.value,
+                )
+                self._record_stream_event(
+                    request_id,
+                    virtual_model,
+                    attempts,
+                    candidate,
+                    failure.error_class.value,
+                    "partial_stream_failure",
+                )
+                raise PartialStreamFailure(failure.error_class) from exc
         finally:
             await _aclose_stream(events)
 
