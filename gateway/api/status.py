@@ -9,6 +9,7 @@ GET /routes    route policies
 from __future__ import annotations
 
 from fastapi import APIRouter, Request
+from fastapi.responses import JSONResponse
 
 router = APIRouter()
 
@@ -25,7 +26,7 @@ async def ready(request: Request):
         service.store.snapshot()
         return {"status": "ready"}
     except Exception:  # noqa: BLE001
-        return {"status": "not_ready"}
+        return JSONResponse(status_code=503, content={"status": "not_ready"})
 
 
 @router.get("/providers")

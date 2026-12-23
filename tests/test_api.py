@@ -155,6 +155,20 @@ def test_v1_models_and_status_endpoints():
     assert providers["opencode"]["keys"][1]["reserve"] is True
 
 
+def test_ready_returns_503_when_store_unavailable():
+    config, service, _store = _make_service()
+
+    class BrokenStore:
+        def snapshot(self):
+            raise RuntimeError("db unavailable")
+
+    service.store = BrokenStore()
+    client = _client(config, service)
+    resp = client.get("/ready")
+    assert resp.status_code == 503
+    assert resp.json() == {"status": "not_ready"}
+
+
 def test_auth_token_required_when_configured():
     from gateway.config.schema import ServerConfig
 
