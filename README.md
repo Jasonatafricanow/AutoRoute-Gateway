@@ -5,6 +5,8 @@
 ![Python](https://img.shields.io/badge/python-%E2%89%A53.11-3776AB?logo=python&logoColor=white)
 ![Version](https://img.shields.io/badge/version-0.3.1-555)
 
+[LLM Guide (llms.txt)](llms.txt)
+
 **An OpenAI-compatible LLM routing gateway that stays semantically honest when upstream providers fail halfway through a stream.**
 
 <p align="center">

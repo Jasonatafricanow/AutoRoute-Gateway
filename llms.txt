@@ -1,0 +1,67 @@
+# AutoRoute-Gateway
+
+> Capability-aware, OpenAI-compatible multi-provider LLM routing gateway (`v0.3.1`) enforcing credential-scoped health and a hard streaming response-commit boundary.
+
+Layer **L0 · Inference Plane** in the `Jasonatafricanow` 5-layer local-first personal AI stack. Runs standalone as a local FastAPI HTTP service (`python -m tools.run_gateway`, loopback by default) providing resilient multi-provider routing beneath personal agents and control surfaces (e.g., `home-console` model gateway proxy).
+
+**Explicit Non-Goals:** Deliberately excludes model hosting, billing, prompt policy, distributed clustering/scheduling, agent orchestration, universal scorer optimality claims, uncaptured provider behavior guarantees, and default-safe CLI executor operation.
+
+## Core Invariants & Surfaces
+
+- **`provider != credential != model` (`gateway/domain/`, `gateway/config/schema.py`)**: Providers, credentials, and concrete models are modeled as independent entities; virtual models resolve to `(provider, credential, model)` candidates via `gateway/routing/candidate_builder.py`.
+- **Capability Filtering Before Scoring (`gateway/routing/capability_gate.py` → `scorer.py`)**: Candidates lacking required streaming, tool-calling, vision, or context window support are dropped *before* preference or health scoring runs (`400 capability_unsatisfiable` when none match).
+- **Credential-Scoped Health & Quota (`gateway/state/sqlite.py`, `gateway/policy/`)**: Upstream failures normalize into `ErrorClass` (`auth`, `token_limit`, `rate_limit`, `quota`, `model_not_found`, `network`, `server`, `unknown`) and persist under normalized non-NULL SQLite scope keys per credential so one failed/exhausted key never disables sibling keys for the same provider.
+- **Hard Streaming Response-Commit Boundary (`gateway/service.py`)**: Pre-commit failures legally fall back to the next candidate (metadata/role-only SSE prefix events are buffered so they never close the fallback window prematurely); once the first substantive output chunk is committed downstream, mid-stream errors terminate with `PARTIAL_STREAM_FAILURE` and never splice two models' answers together.
+- **Loopback Auth Hardening & Opt-In CLI Executor (`gateway/app.py`, `gateway/executors/codex.py`)**: With `server.auth.token`, uses constant-time comparison (`hmac.compare_digest`); without a token, allows loopback peers only and rejects `Origin` and non-loopback `Host` headers. The Codex CLI executor is disabled by default, excluded from default routes, and runs with an isolated cwd and sanitized environment when explicitly enabled.
+- **Gate D Conformance (`docs/ACCEPTANCE_GATE_D.md`, `docs/PROVIDER_CAPABILITY_CONFORMANCE_MATRIX.yaml`)**: 10/10 acceptance cases verified across live gateway E2E checks (`tools/acceptance_check.py`) and offline unit/fault-injection regressions.
+- **HTTP Endpoints (`gateway/api/`)**: `POST /v1/chat/completions`, `GET /v1/models`, `GET /health`, `GET /ready`, `GET /providers`, `GET /routes`.
+
+## Reading Guide (Start Here by Question)
+
+- **Want the `gateway/` package dependency graph, endpoint contracts, and past bug fixes?** → Read [ARCHITECTURE.md](https://github.com/Jasonatafricanow/AutoRoute-Gateway/blob/main/ARCHITECTURE.md)
+- **Want formal routing rules, domain model, and `ErrorClass` specifications?** → Read [docs/SPEC.md](https://github.com/Jasonatafricanow/AutoRoute-Gateway/blob/main/docs/SPEC.md)
+- **Want post-audit security/SQLite/stream fixes and the CLI executor threat model?** → Read [docs/ARCHITECTURE_AND_CONTRACTS.md](https://github.com/Jasonatafricanow/AutoRoute-Gateway/blob/main/docs/ARCHITECTURE_AND_CONTRACTS.md)
+- **Want Gate D 10/10 acceptance scenarios and stream-commit verification details?** → Read [docs/ACCEPTANCE_GATE_D.md](https://github.com/Jasonatafricanow/AutoRoute-Gateway/blob/main/docs/ACCEPTANCE_GATE_D.md)
+- **Want captured upstream transport nuances and verified provider capability records?** → Read [docs/REAL_TRANSPORT_CONTRACT.md](https://github.com/Jasonatafricanow/AutoRoute-Gateway/blob/main/docs/REAL_TRANSPORT_CONTRACT.md) and [docs/PROVIDER_CAPABILITY_CONFORMANCE_MATRIX.yaml](https://github.com/Jasonatafricanow/AutoRoute-Gateway/blob/main/docs/PROVIDER_CAPABILITY_CONFORMANCE_MATRIX.yaml)
+
+**Authority Order:** current source code (`gateway/`) → executable tests & `pyproject.toml` → [ARCHITECTURE.md](https://github.com/Jasonatafricanow/AutoRoute-Gateway/blob/main/ARCHITECTURE.md) & [docs/SPEC.md](https://github.com/Jasonatafricanow/AutoRoute-Gateway/blob/main/docs/SPEC.md) → historical notes (`DEVELOPMENT.md`).
+
+**Do-Not-Confuse / Trap Warnings:**
+- Do NOT delete or modify `restart-model-gateway*.bat` without an explicit host scheduler audit (`AGENTS.md`).
+- Behind a same-host reverse proxy every peer looks like loopback — always configure `server.auth.token` there. Never add test-only host/auth bypasses (such as treating literal `testclient` as loopback).
+- Enabling `executors/codex.py` gives a subprocess access to files readable by the gateway OS user (including `.env`); run it under a separate OS user or container if opted in.
+
+## Quickstart & Verification
+
+```bash
+python -m pip install -e ".[dev]"
+python scripts/check_ruff_baseline.py  # Ruff monotonic baseline (E, F, I, UP, B, BLE001, C901, SLF001)
+python -m pytest -q                    # Offline routing, SQLite scope, auth & stream-commit suite
+```
+
+Run locally (binds loopback `127.0.0.1` by default):
+
+```bash
+cp examples/gateway.yaml.example gateway.yaml
+cp examples/.env.example .env
+python -m tools.run_gateway --config gateway.yaml --env .env
+```
+
+## Documentation
+
+- [AGENTS.md](https://github.com/Jasonatafricanow/AutoRoute-Gateway/blob/main/AGENTS.md): Core invariants, untrusted boundaries, testing law, and Ruff ratchet rules.
+- [ARCHITECTURE.md](https://github.com/Jasonatafricanow/AutoRoute-Gateway/blob/main/ARCHITECTURE.md): One-page module dependency map, HTTP contracts, and known pitfalls.
+- [README.md](https://github.com/Jasonatafricanow/AutoRoute-Gateway/blob/main/README.md): Overview, Mermaid request flow, quickstart, and honest scope.
+- [docs/SPEC.md](https://github.com/Jasonatafricanow/AutoRoute-Gateway/blob/main/docs/SPEC.md): Core routing, capability gate, and domain specification.
+- [docs/ARCHITECTURE_AND_CONTRACTS.md](https://github.com/Jasonatafricanow/AutoRoute-Gateway/blob/main/docs/ARCHITECTURE_AND_CONTRACTS.md): Audit hardening, CLI executor threat model, and bounded completeness.
+- [docs/ACCEPTANCE_GATE_D.md](https://github.com/Jasonatafricanow/AutoRoute-Gateway/blob/main/docs/ACCEPTANCE_GATE_D.md): Gate D 10/10 conformance report (Chinese).
+- [docs/REAL_TRANSPORT_CONTRACT.md](https://github.com/Jasonatafricanow/AutoRoute-Gateway/blob/main/docs/REAL_TRANSPORT_CONTRACT.md): Captured upstream HTTP/SSE transport behavior.
+- [docs/PROVIDER_CAPABILITY_CONFORMANCE_MATRIX.yaml](https://github.com/Jasonatafricanow/AutoRoute-Gateway/blob/main/docs/PROVIDER_CAPABILITY_CONFORMANCE_MATRIX.yaml): Structured provider capability verification records.
+
+## Optional
+
+- [DEVELOPMENT.md](https://github.com/Jasonatafricanow/AutoRoute-Gateway/blob/main/DEVELOPMENT.md): Chronological design choices and audit corrections.
+- [examples/gateway.yaml.example](https://github.com/Jasonatafricanow/AutoRoute-Gateway/blob/main/examples/gateway.yaml.example): Reference routing, provider, credential, and virtual-model configuration.
+- [tools/acceptance_check.py](https://github.com/Jasonatafricanow/AutoRoute-Gateway/blob/main/tools/acceptance_check.py): Repeatable Gate D live-gateway end-to-end checker.
+- [tools/capture_proxy.py](https://github.com/Jasonatafricanow/AutoRoute-Gateway/blob/main/tools/capture_proxy.py): Upstream transport capture utility for conformance debugging.
+- [Portfolio Master Guide (Jasonatafricanow)](https://github.com/Jasonatafricanow/Jasonatafricanow/blob/main/llms.txt): Cross-repo reading map for all 20 repositories in the stack.
