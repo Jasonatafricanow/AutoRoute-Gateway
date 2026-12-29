@@ -133,3 +133,41 @@ async def test_role_only_prefix_failure_falls_back_before_commit(monkeypatch):
         and event.get("action") == "success"
         for event in recorded
     )
+
+
+@pytest.mark.asyncio
+async def test_http_sse_eof_without_done_or_finish_reason_raises_partial_failure():
+    import httpx
+
+    from gateway.domain.capability import Capability, CapabilitySet
+    from gateway.domain.model import ConcreteModel
+    from gateway.providers.base import AdapterError
+    from gateway.providers.openai_compatible import OpenAiCompatibleAdapter
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        # Clean HTTP 200 EOF after partial token without [DONE] or finish_reason
+        body = b'data: {"id":"1","choices":[{"index":0,"delta":{"content":"partial"}}]}\n\n'
+        return httpx.Response(
+            200,
+            headers={"content-type": "text/event-stream"},
+            content=body,
+        )
+
+    model = ConcreteModel(
+        model_id="DS-Flash",
+        provider_id="amd",
+        capabilities=CapabilitySet([Capability.TEXT, Capability.STREAM]),
+    )
+    adapter = OpenAiCompatibleAdapter("amd", "http://test.local/v1", [model])
+    adapter._client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    try:
+        seen = []
+        with pytest.raises(AdapterError, match="SSE stream closed before \\[DONE\\]"):
+            async for ev in adapter.chat_completions_stream(
+                {"messages": [{"role": "user", "content": "hi"}]}, "sec", "DS-Flash"
+            ):
+                seen.append(ev)
+        assert len(seen) == 1
+        assert seen[0]["data"]["choices"][0]["delta"]["content"] == "partial"
+    finally:
+        await adapter.aclose()

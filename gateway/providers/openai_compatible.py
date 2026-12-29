@@ -104,7 +104,7 @@ class OpenAiCompatibleAdapter(ProviderAdapter):
                     if resp.status_code not in (401, 403):
                         await resp.aread()
                     raise self._classify_http_error(httpx.HTTPStatusError(f"{resp.status_code}", request=resp.request, response=resp))
-                async for event in _iter_sse_events(resp):
+                async for event in _iter_sse_events(resp, provider_id=self.provider_id):
                     yield event
         except httpx.HTTPError as exc:
             raise AdapterError(f"{self.provider_id} stream transport failure: {exc}") from exc
@@ -126,28 +126,50 @@ class OpenAiCompatibleAdapter(ProviderAdapter):
             self._client = None
 
 
-async def _iter_sse_events(resp: httpx.Response) -> AsyncIterator[dict]:
-    """Parse an OpenAI-compatible SSE stream into event dicts.
+def _chunk_has_finish_reason(payload: object) -> bool:
+    if not isinstance(payload, dict):
+        return False
+    choices = payload.get("choices")
+    if not isinstance(choices, list):
+        return False
+    return any(isinstance(c, dict) and bool(c.get("finish_reason")) for c in choices)
 
-    Yields {"data": <parsed json or text>} per event, including [DONE].
-    """
-    async for line in resp.aiter_lines():
-        line = line.strip()
-        if not line:
+
+def _parse_sse_line(raw_line: str) -> dict | None:
+    line = raw_line.strip()
+    if not line or line.startswith(":"):
+        return None
+    if line.startswith("data:"):
+        data = line[5:].strip()
+        if data == "[DONE]":
+            return {"data": "[DONE]"}
+        try:
+            return {"data": json.loads(data)}
+        except json.JSONDecodeError:
+            return {"data": data}
+    if line.startswith("event:"):
+        return {"event": line[6:].strip()}
+    return {"raw": line}
+
+
+async def _iter_sse_events(
+    resp: httpx.Response, *, provider_id: str = "upstream"
+) -> AsyncIterator[dict]:
+    """Parse an OpenAI-compatible SSE stream into event dicts and reject truncated EOF."""
+    saw_done = False
+    saw_finish = False
+    async for raw_line in resp.aiter_lines():
+        event = _parse_sse_line(raw_line)
+        if event is None:
             continue
-        if line.startswith(":"):
-            continue
-        if line.startswith("data:"):
-            data = line[5:].strip()
-            if data == "[DONE]":
-                yield {"data": "[DONE]"}
-                continue
-            try:
-                yield {"data": json.loads(data)}
-            except json.JSONDecodeError:
-                yield {"data": data}
-        elif line.startswith("event:"):
-            yield {"event": line[6:].strip()}
+        data = event.get("data")
+        if data == "[DONE]":
+            saw_done = True
+        elif _chunk_has_finish_reason(data):
+            saw_finish = True
+        yield event
+    if not saw_done:
+        if saw_finish:
+            yield {"data": "[DONE]"}
         else:
-            # tolerate non-standard framing: pass the raw line through
-            yield {"raw": line}
+            raise AdapterError(f"{provider_id} SSE stream closed before [DONE]")
